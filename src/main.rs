@@ -27,6 +27,16 @@ fn run() -> Result<()> {
     if args.get(1).is_some_and(|s| s == "stack") {
         return cli::stack::run(&args[2..]);
     }
+    if let Some(command @ ("units" | "run")) = args.get(1).map(String::as_str) {
+        #[cfg(feature = "native-cog")]
+        return if command == "units" {
+            cli::units::units(&args[2..])
+        } else {
+            cli::units::run(&args[2..])
+        };
+        #[cfg(not(feature = "native-cog"))]
+        return Err(format!("{command} requires a build with the native-cog feature").into());
+    }
     if args.get(1).is_some_and(|s| s == "discover-job") {
         #[cfg(all(feature = "native-hdf5", feature = "authenticated-http"))]
         return cli::discovery::job(&args[2..]);

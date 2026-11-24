@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashSet};
 pub(crate) struct NativeSelectionPolicy {
     annual_dist_extended_north: BTreeMap<String, AnnualDistExtendedNorth>,
     hls_pc_southern: BTreeMap<String, HlsPcSouthern>,
+    /// Work-unit restriction of each asset's selected window, in native pixels.
+    clips: BTreeMap<String, Window>,
 }
 struct HlsPcSouthern {
     product: String,
@@ -27,8 +29,16 @@ struct AnnualDistExtendedNorth {
     asset: crate::products::ProductAsset,
 }
 impl NativeSelectionPolicy {
+    /// True when no product-specific grid exception is registered.
     pub(crate) fn is_empty(&self) -> bool {
         self.annual_dist_extended_north.is_empty() && self.hls_pc_southern.is_empty()
+    }
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn clipped(clips: BTreeMap<String, Window>) -> Self {
+        Self {
+            clips,
+            ..Self::default()
+        }
     }
     pub(crate) fn admit_hls_pc_southern(
         &mut self,
@@ -260,6 +270,13 @@ fn plan_cog_asset(
         let Some(window) = cog::window(&layout, &spatial)? else {
             continue;
         };
+        let window = match selection_policy.clips.get(&asset.id) {
+            Some(clip) => match intersection(&window, clip) {
+                Some(window) => window,
+                None => continue,
+            },
+            None => window,
+        };
         if mask.is_some() && !cog::native_selected() && layout.nodata.is_none() {
             return fail("GDAL AOI masking requires representable UInt16 source nodata; native COG supports distinct no-nodata AOI masks");
         }
@@ -335,6 +352,18 @@ fn plan_cog_asset(
         }
     }
     Ok(())
+}
+fn intersection(a: &Window, b: &Window) -> Option<Window> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    (right > x && bottom > y).then(|| Window {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    })
 }
 pub(crate) fn push(
     p: &mut Plan,

@@ -24,6 +24,9 @@ pub(crate) fn requires_zarr_bindings(r: &Request) -> bool {
 pub(crate) struct Sources {
     objects: BTreeMap<String, Arc<Objects>>,
     cog_identities: Option<Arc<crate::stac_workflow::CogIdentities>>,
+    /// Work-unit sources: identities come from the unit and are enforced by
+    /// `If-Match` on each range request, so no HEAD pass is issued.
+    pinned: bool,
     #[cfg(feature = "native-cog")]
     pub(crate) native: crate::native_cog::Snapshots,
     pub(crate) v3: Arc<crate::zarr_v3::Context>,
@@ -42,6 +45,19 @@ impl Sources {
             self.native = self.native.with_reader_identities(identities.clone());
         }
         self.cog_identities = Some(identities);
+    }
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn pin_cog_identities(&mut self, identities: crate::stac_workflow::CogIdentities) {
+        self.install_cog_identities(identities);
+        self.pinned = true;
+    }
+    pub(crate) fn pinned(&self) -> bool {
+        self.pinned
+    }
+    /// Object size recorded when this source's identity was resolved.
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn cog_identity_bytes(&self, asset_id: &str) -> Option<u64> {
+        self.cog_identities.as_ref()?.bytes(asset_id)
     }
     pub(crate) fn clear_cog_reader_identities(&mut self) {
         #[cfg(feature = "native-cog")]
@@ -84,6 +100,9 @@ impl Sources {
         }
         #[cfg(feature = "native-cog")]
         self.native.validate()?;
+        if self.pinned {
+            return Ok(self.cog_identities.as_deref().cloned());
+        }
         let result = crate::stac_workflow::validate_identities(request, limits).and_then(|fresh| {
             if let Some(prepared) = &self.cog_identities {
                 fresh.validate_against(prepared)?;

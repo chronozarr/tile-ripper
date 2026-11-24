@@ -96,6 +96,9 @@ fn sample_type(l: &Layout) -> Result<SampleType> {
     }
 }
 
+/// 4 KiB TIFF header pages keyed by byte offset, as carried by a work unit.
+pub(crate) type MetadataPages = Vec<(u64, Vec<u8>)>;
+
 struct PhysicalMetadata {
     geokey_directory: Vec<u16>,
     geo_double_params: Vec<f64>,
@@ -327,11 +330,39 @@ impl Snapshots {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
+    /// Install metadata pages carried by a work unit. A snapshot that does not
+    /// fit the prepared reservation is dropped and the reader fetches headers.
+    pub(crate) fn seed(&self, a: &Asset, size: u64, pages: MetadataPages) -> Result<()> {
+        let snapshot = range::Snapshot::from_pages(a, size, pages)?;
+        let mut entries = self.shared.entries.lock().unwrap();
+        let retained = entries.values().map(|s| s.bytes()).sum::<usize>();
+        if retained
+            .checked_add(snapshot.bytes())
+            .is_some_and(|n| n <= self.shared.cap)
+        {
+            entries.insert(a.id.clone(), Arc::new(snapshot));
+        } else {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    /// Object size and retained parser pages for one prepared asset, if any.
+    pub(crate) fn export(&self, a: &Asset) -> Option<(u64, MetadataPages)> {
+        let snapshot = self.get(a)?;
+        Some((
+            snapshot.size(),
+            snapshot
+                .pages()
+                .map(|(offset, page)| (offset, page.to_vec()))
+                .collect(),
+        ))
+    }
     pub(crate) fn inspect(&self, a: &Asset, band: usize) -> Result<Layout> {
+        let seeded = self.get(a);
         let (tiff, source) = open(
             a,
             0,
-            None,
+            seeded.as_deref(),
             self.shared.failed.clone(),
             self.session(a)?,
             self.reader_identity(a)?,

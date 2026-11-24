@@ -1,0 +1,305 @@
+#![cfg(all(feature = "native-cog", not(feature = "gdal")))]
+//! Work units: a job split by a driver and run piecewise must deliver the same
+//! pixels as the unsplit job, and a remote unit must issue only conditional
+//! tile reads.
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use tile_ripper::{acquisition, cog::LayoutCache, units::Unit, *};
+
+const FIXTURE: &str = "hls_int16.tif";
+const EDGE: usize = 32;
+
+fn fixture_path() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/native_cog")
+        .join(FIXTURE)
+        .to_string_lossy()
+        .into()
+}
+fn request(locator: String) -> Request {
+    Request {
+        source: Source::Assets {
+            assets: vec![Asset {
+                etag: None,
+                id: "scene".into(),
+                locator,
+                format: Format::Cog,
+                datetime: None,
+            }],
+        },
+        spatial: Spatial::Bounds {
+            crs: "EPSG:32617".into(),
+            bbox: [500000., 3999040., 500960., 4000000.],
+        },
+        time: None,
+        variables: vec![Variable::Band { index: 1 }],
+        quality: vec![],
+        grid: Grid::Native,
+        operations: vec![],
+        sink: Sink::Callback,
+        budget: Budget {
+            buffer_bytes: 16 * 1024 * 1024,
+            max_nodes: 4096,
+            chunk_edge: 64,
+        },
+    }
+}
+/// Place delivered chunks on the source grid by their absolute windows.
+fn collect(prepared: &acquisition::Prepared, grid: &mut [Option<i16>]) -> ExecutionReport {
+    prepared
+        .execute(|chunk| {
+            let values = chunk.pixels.as_i16().ok_or("expected Int16")?;
+            for row in 0..chunk.window.height {
+                for column in 0..chunk.window.width {
+                    let cell = &mut grid[(chunk.window.y + row) * EDGE + chunk.window.x + column];
+                    assert!(cell.is_none(), "pixel delivered twice");
+                    *cell = Some(values[row * chunk.window.width + column]);
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
+}
+fn through_json(unit: &Unit) -> Unit {
+    serde_json::from_str(&serde_json::to_string(unit).unwrap()).unwrap()
+}
+
+#[test]
+fn split_units_deliver_every_pixel_of_the_unsplit_job_exactly_once() {
+    let prepared =
+        acquisition::prepare(&request(fixture_path()), &mut LayoutCache::default()).unwrap();
+    let mut whole = vec![None; EDGE * EDGE];
+    collect(&prepared, &mut whole);
+    assert!(whole.iter().all(Option::is_some));
+
+    // One byte per unit forces a split at every 16-pixel source block row.
+    let units = prepared.units(1).unwrap();
+    let windows: Vec<_> = units.iter().map(|u| u.sources[0].window.clone()).collect();
+    assert_eq!(
+        windows,
+        [0, 16].map(|y| Window {
+            x: 0,
+            y,
+            width: EDGE,
+            height: 16
+        })
+    );
+    assert_eq!(units.iter().map(|u| u.estimate.tiles).sum::<usize>(), 4);
+    assert!(units.iter().all(|u| u.job == units[0].job));
+    assert_ne!(units[0].id, units[1].id);
+
+    let mut pieces = vec![None; EDGE * EDGE];
+    for unit in &units {
+        let unit = through_json(unit);
+        let report = collect(&acquisition::prepare_unit(&unit).unwrap(), &mut pieces);
+        assert_eq!(unit.receipt(&report)["status"], "complete");
+    }
+    assert_eq!(whole, pieces);
+
+    // A large target keeps the job in one unit covering the whole window.
+    let single = prepared.units(units::DEFAULT_TARGET_BYTES).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].sources[0].window.height, EDGE);
+}
+
+#[test]
+fn edited_or_credentialed_units_are_refused_before_any_read() {
+    let prepared =
+        acquisition::prepare(&request(fixture_path()), &mut LayoutCache::default()).unwrap();
+    let unit = prepared.units(1).unwrap().remove(0);
+
+    let mut moved = unit.clone();
+    moved.sources[0].window.y = 16;
+    let error = acquisition::prepare_unit(&moved).err().unwrap().to_string();
+    assert!(error.contains("does not match its contents"), "{error}");
+
+    let mut value = serde_json::to_value(&unit).unwrap();
+    value["request"]["source"]["assets"][0]["locator"] =
+        "https://example.invalid/scene.tif?sig=test-only".into();
+    value["request"]["source"]["assets"][0]["etag"] = "\"v1\"".into();
+    value["sources"][0]["bytes"] = 1964.into();
+    let signed: Unit = serde_json::from_value(value).unwrap();
+    let error = signed.validate().err().unwrap().to_string();
+    assert!(error.contains("canonical URLs"), "{error}");
+
+    let mut future = unit;
+    future.unit_version += 1;
+    let error = future.validate().err().unwrap().to_string();
+    assert!(error.contains("not supported by this build"), "{error}");
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    range: Option<String>,
+    if_match: Option<String>,
+}
+/// Loopback object store serving one file with HEAD and conditional range GET.
+struct Store {
+    locator: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    changed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Store {
+    fn new(object: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let locator = format!("http://{}/scene.tif", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let changed = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (log, change, stop) = (seen.clone(), changed.clone(), stopped.clone());
+        let worker = thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let method = line.split_whitespace().next().unwrap().to_owned();
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                let range = headers.get("range").cloned();
+                log.lock().unwrap().push(Seen {
+                    method: method.clone(),
+                    range: range.clone(),
+                    if_match: headers.get("if-match").cloned(),
+                });
+                let etag = if change.load(Ordering::Acquire) {
+                    "\"v2\""
+                } else {
+                    "\"v1\""
+                };
+                let response = if method == "HEAD" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        object.len()
+                    )
+                    .into_bytes()
+                } else if headers.get("if-match").is_some_and(|sent| sent != etag) {
+                    b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else {
+                    let (start, end) = range
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.split_once('-'))
+                        .unwrap();
+                    let (start, end): (usize, usize) =
+                        (start.parse().unwrap(), end.parse().unwrap());
+                    let mut response = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        object.len(),
+                        end - start + 1
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&object[start..=end]);
+                    response
+                };
+                let _ = socket.write_all(&response);
+            }
+        });
+        Self {
+            locator,
+            seen,
+            changed,
+            stopped,
+            worker: Some(worker),
+        }
+    }
+    fn take(&self) -> Vec<Seen> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn remote_unit_issues_only_conditional_tile_reads_and_fails_when_the_source_changes() {
+    let store = Store::new(std::fs::read(fixture_path()).unwrap());
+    let prepared =
+        acquisition::prepare(&request(store.locator.clone()), &mut LayoutCache::default()).unwrap();
+    let mut whole = vec![None; EDGE * EDGE];
+    collect(&prepared, &mut whole);
+    let baseline = store.take();
+    let baseline_heads = baseline.iter().filter(|r| r.method == "HEAD").count();
+    assert!(
+        baseline_heads > 0,
+        "ordinary preparation checks identity by HEAD"
+    );
+
+    let units = prepared.units(units::DEFAULT_TARGET_BYTES).unwrap();
+    assert_eq!(units.len(), 1);
+    let unit = through_json(&units[0]);
+    assert_eq!(unit.sources[0].bytes, Some(1964));
+    assert!(!unit.sources[0].pages.is_empty());
+    assert!(
+        store.take().is_empty(),
+        "splitting a prepared job reads nothing"
+    );
+
+    let mut pieces = vec![None; EDGE * EDGE];
+    let report = collect(&acquisition::prepare_unit(&unit).unwrap(), &mut pieces);
+    assert_eq!(whole, pieces);
+    let seen = store.take();
+    assert!(seen.iter().all(|r| r.method == "GET"), "{seen:?}");
+    assert!(
+        seen.iter().all(|r| r.if_match.as_deref() == Some("\"v1\"")),
+        "{seen:?}"
+    );
+    // Header pages came with the unit, so no request starts at the file header.
+    assert!(
+        seen.iter()
+            .all(|r| !r.range.as_deref().unwrap().starts_with("bytes=0-")),
+        "{seen:?}"
+    );
+    assert_eq!(Some(seen.len() as u64), report.source_data_requests);
+    assert!(seen.len() < baseline.len());
+
+    store.changed.store(true, Ordering::Release);
+    let mut delivered = 0;
+    let stale = acquisition::prepare_unit(&unit).and_then(|prepared| {
+        prepared.execute(|_| {
+            delivered += 1;
+            Ok(())
+        })
+    });
+    assert!(stale.is_err());
+    assert_eq!(delivered, 0);
+    assert!(store.take().iter().all(|r| r.method == "GET"));
+}
