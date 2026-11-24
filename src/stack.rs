@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,14 +16,38 @@ use std::{
     },
 };
 use zarrs::{
-    array::{Array, ArrayBytes, ArrayMetadataOptions, ArraySubset},
+    array::{data_type, Array, ArrayBytes, ArrayMetadataOptions, ArraySubset, CodecOptions},
     group::Group,
     storage::{StoreKey, WritableStorageTraits},
 };
-use zarrs_filesystem::FilesystemStore;
+use zarrs_filesystem::{FilesystemStore, FilesystemStoreOptions};
+type SourceArray = Array<crate::zarr_decode::Checked<FilesystemStore>>;
 
-/// Default spatial chunk edge; matches the chronozarr default so conversion re-chunks nothing.
+/// Default spatial chunk edge. The stack is an intermediate Zarr, not a chronozarr store.
 pub const DEFAULT_CHUNK_EDGE: u64 = 512;
+/// Default reservation for pixel buffers, decoded source chunks and codec scratch.
+/// Metadata and the process runtime are separately bounded, not an RSS guarantee.
+pub const DEFAULT_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_OBSERVATIONS: usize = 4096;
+const CODEC_RESERVATION: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub chunk_edge: u64,
+    pub buffer_bytes: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            chunk_edge: DEFAULT_CHUNK_EDGE,
+            buffer_bytes: DEFAULT_BUFFER_BYTES,
+        }
+    }
+}
 
 /// One per-observation group of the input, as the stacker needs it.
 #[derive(Clone, Debug)]
@@ -32,6 +57,8 @@ pub(crate) struct Observation {
     item_id: Option<String>,
     href: Option<String>,
     object_version: Option<String>,
+    source: Value,
+    source_record: Value,
     collection: Option<String>,
     band: String,
     datetime: String,
@@ -46,6 +73,7 @@ pub(crate) struct Observation {
     offset: Option<f64>,
     units: Option<String>,
     quality: Vec<String>,
+    max_source_chunk_bytes: u64,
 }
 
 /// Exact grouping identity. Floats compare by bit pattern: equal grids give
@@ -81,14 +109,12 @@ impl Key {
             quality: o.quality.clone(),
         }
     }
-    /// Equal apart from scale/offset: a calibration break, not a different grid.
-    fn same_but_calibration(&self, other: &Self) -> bool {
-        let strip = |k: &Self| Self {
+    fn without_calibration(&self) -> Self {
+        Self {
             scale: None,
             offset: None,
-            ..k.clone()
-        };
-        self != other && strip(self) == strip(other)
+            ..self.clone()
+        }
     }
 }
 
@@ -181,22 +207,56 @@ impl Plan {
     fn last(&self, s: &Stack) -> &Observation {
         &self.observations[s.slots[s.slots.len() - 1][0]]
     }
-    pub(crate) fn calibration_breaks(&self) -> Vec<Value> {
-        let mut breaks = Vec::new();
-        for (i, a) in self.stacks.iter().enumerate() {
-            for (j, b) in self.stacks.iter().enumerate().skip(i + 1) {
-                if a.key.same_but_calibration(&b.key) && a.bands == b.bands {
-                    let (ea, eb) = (self.first(a), self.first(b));
-                    breaks.push(json!({"stacks":[i,j],"bands":a.bands,
-                        "before":{"scale":ea.scale,"offset":ea.offset,"last":self.last(a).datetime},
-                        "after":{"scale":eb.scale,"offset":eb.offset,"first":eb.datetime},
-                        "meaning":"same grid and bands with different calibration; the series is split, not refused"}));
-                }
+    fn calibration_events(&self) -> (Vec<Value>, Vec<Value>) {
+        // Compare adjacent observations on the combined timeline, rather than
+        // comparing the extrema of calibration buckets (A-B-A interleaves).
+        let mut families =
+            BTreeMap::<(Key, Vec<String>), BTreeMap<i64, Vec<(usize, &Observation)>>>::new();
+        for (k, stack) in self.stacks.iter().enumerate() {
+            let mut bands = stack.bands.clone();
+            bands.sort();
+            let timeline = families
+                .entry((stack.key.without_calibration(), bands))
+                .or_default();
+            for slot in &stack.slots {
+                let o = &self.observations[slot[0]];
+                timeline.entry(o.time_ms).or_default().push((k, o));
             }
         }
-        breaks
+        let mut breaks = Vec::new();
+        let mut ambiguities = Vec::new();
+        for ((_, bands), timeline) in families {
+            let mut previous: Option<(usize, &Observation)> = None;
+            for variants in timeline.values() {
+                if variants.len() != 1 {
+                    ambiguities.push(json!({"datetime":variants[0].1.datetime,"bands":bands,
+                        "stacks":variants.iter().map(|(k,_)|*k).collect::<Vec<_>>(),
+                        "meaning":"distinct calibration variants share an instant; no chronological boundary is inferred"}));
+                    previous = None;
+                    continue;
+                }
+                let (k, o) = variants[0];
+                if let Some((j, before)) = previous {
+                    if before.scale.map(f64::to_bits) != o.scale.map(f64::to_bits)
+                        || before.offset.map(f64::to_bits) != o.offset.map(f64::to_bits)
+                    {
+                        breaks.push(json!({"stacks":[j,k],"bands":bands,
+                            "before":{"scale":before.scale,"offset":before.offset,"last":before.datetime},
+                            "after":{"scale":o.scale,"offset":o.offset,"first":o.datetime},
+                            "meaning":"adjacent observations have different calibration; stacks remain separate and may interleave"}));
+                    }
+                }
+                previous = Some((k, o));
+            }
+        }
+        (breaks, ambiguities)
+    }
+    #[cfg(test)]
+    fn calibration_breaks(&self) -> Vec<Value> {
+        self.calibration_events().0
     }
     pub(crate) fn summary(&self) -> Value {
+        let (breaks, ambiguities) = self.calibration_events();
         json!({
             "stacks": self.stacks.iter().enumerate().map(|(k, s)| {
                 let o = self.first(s);
@@ -206,7 +266,8 @@ impl Plan {
                     "bands":s.bands,"quality":o.quality,"first":o.datetime,"last":self.last(s).datetime})
             }).collect::<Vec<_>>(),
             "refusals": self.refusals,
-            "calibration_breaks": self.calibration_breaks(),
+            "calibration_breaks": breaks,
+            "calibration_ambiguities": ambiguities,
         })
     }
 }
@@ -217,15 +278,59 @@ fn input_store(input: &Path) -> Result<Arc<FilesystemStore>> {
     })?))
 }
 
-/// Reads the completion manifest and every observation's metadata. Refuses
-/// observations that cannot be stacked rather than guessing.
-fn read_input(input: &Path) -> Result<(Value, u64, Plan)> {
-    let path = input.join("manifest.json");
-    let bytes = fs::read(&path).map_err(|e| {
-        format!(
-            "{} is not a completed tile-ripper output ({}: {e}); stack only reads published fetch results",
-            input.display(),
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{} exceeds the {limit}-byte stack metadata limit",
             path.display()
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+fn preflight_metadata(input: &Path, node: &str, total: &mut u64) -> Result<()> {
+    for name in ["zarr.json", ".zgroup", ".zarray", ".zattrs"] {
+        let path = input.join(node).join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        };
+        if !metadata.is_file() || metadata.len() > MAX_METADATA_FILE_BYTES {
+            return Err(format!(
+                "{} must be a regular metadata file of at most {MAX_METADATA_FILE_BYTES} bytes",
+                path.display()
+            )
+            .into());
+        }
+        *total = total
+            .checked_add(metadata.len())
+            .ok_or("stack metadata byte count overflow")?;
+        if *total > MAX_METADATA_BYTES {
+            return Err(format!(
+                "stack metadata exceeds {MAX_METADATA_BYTES} bytes; narrow the input"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Unsupported observation models are reported individually. Malformed metadata
+/// in an admitted raster is an integrity error, never a silently removed band.
+fn read_input(input: &Path, options: Options, cancelled: &AtomicBool) -> Result<(u64, Plan)> {
+    let path = input.join("manifest.json");
+    let bytes = read_bounded(&path, MAX_MANIFEST_BYTES).map_err(|e| {
+        format!(
+            "{} is not a readable completed tile-ripper output: {e}",
+            input.display()
         )
     })?;
     let manifest: Value =
@@ -242,59 +347,230 @@ fn read_input(input: &Path) -> Result<(Value, u64, Plan)> {
     let records = manifest["outputs"]
         .as_array()
         .ok_or_else(|| format!("{} has no outputs list", path.display()))?;
+    if records.len() > MAX_OBSERVATIONS {
+        return Err(format!(
+            "stack input has {} records; at most {MAX_OBSERVATIONS} are admitted",
+            records.len()
+        )
+        .into());
+    }
     let store = input_store(input)?;
     let mut observations = Vec::new();
     let mut refusals = Vec::new();
+    let mut metadata_bytes = bytes.len() as u64;
     for record in records {
-        let asset = record["asset_id"].as_str().unwrap_or("?").to_owned();
-        match observation(&store, record) {
-            Ok(o) => observations.push(o),
-            Err(e) => refusals.push(refusal(vec![&asset], e.to_string())),
+        check_cancelled(cancelled)?;
+        let asset = record["asset_id"].as_str().unwrap_or("?");
+        let unsupported = if record.get("time_coordinate_role").is_some() {
+            Some("annual-summary observations carry time bounds; this stack version does not stack them")
+        } else if record["datetime"].is_null() {
+            Some("undated observation; a time axis needs a datetime")
+        } else if record["dimensions"]["names"].is_array()
+            && record["dimensions"]["names"] != json!(["time", "y", "x"])
+            || record["dimensions"]["shape"][0]
+                .as_u64()
+                .is_some_and(|n| n > 1)
+        {
+            Some("unsupported observation model; expected one [time, y, x] raster")
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported {
+            refusals.push(refusal(vec![asset], reason.into()));
+            continue;
         }
+        observations.push(
+            observation(
+                &store,
+                input,
+                record,
+                options,
+                &mut metadata_bytes,
+                cancelled,
+            )
+            .map_err(|e| format!("asset {asset}: {e}"))?,
+        );
     }
     Ok((
-        manifest,
         bytes.len() as u64,
         plan_observations(observations, refusals),
     ))
 }
 
-fn observation(store: &Arc<FilesystemStore>, record: &Value) -> Result<Observation> {
+fn dtype_bytes(dtype: &str) -> Result<u64> {
+    match dtype {
+        "uint8" => Ok(1),
+        "uint16" | "int16" => Ok(2),
+        "float32" | "int32" => Ok(4),
+        "float64" | "int64" => Ok(8),
+        _ => Err(format!("unsupported stack dtype {dtype}").into()),
+    }
+}
+
+fn validate_array(
+    array: &Array<FilesystemStore>,
+    shape: &[u64],
+    dtype: &str,
+    dimensions: &[&str],
+    options: Options,
+) -> Result<u64> {
+    let expected_type = match dtype {
+        "uint8" => data_type::uint8(),
+        "uint16" => data_type::uint16(),
+        "int16" => data_type::int16(),
+        "float32" => data_type::float32(),
+        "float64" => data_type::float64(),
+        "int32" => data_type::int32(),
+        "int64" => data_type::int64(),
+        _ => return Err(format!("{}: unsupported dtype {dtype}", array.path()).into()),
+    };
+    if array.shape() != shape || array.data_type() != &expected_type {
+        return Err(format!("{}: actual shape {:?} and dtype {:?} disagree with expected shape {shape:?} and dtype {dtype}", array.path(), array.shape(), array.data_type()).into());
+    }
+    let dims = json!(dimensions);
+    if let Some(mapping) = array.attributes().get("grid_mapping") {
+        if mapping.as_str() != Some("spatial_ref") {
+            return Err(format!("{}: grid_mapping must refer to spatial_ref", array.path()).into());
+        }
+    }
+    let declared = array.attributes().get("_ARRAY_DIMENSIONS");
+    if declared.is_some_and(|d| *d != dims)
+        || array
+            .dimension_names()
+            .as_ref()
+            .is_some_and(|d| json!(d) != dims)
+        || (declared.is_none() && array.dimension_names().is_none())
+    {
+        return Err(format!(
+            "{}: dimension metadata disagrees with {dimensions:?}",
+            array.path()
+        )
+        .into());
+    }
+    let metadata = serde_json::to_value(array.metadata())?;
+    if !metadata["chunks"].is_array() && metadata["chunk_grid"]["name"] != "regular" {
+        return Err(format!(
+            "{}: only regular source chunk grids are admitted",
+            array.path()
+        )
+        .into());
+    }
+    let chunk_bytes = array
+        .chunk_shape(&vec![0; shape.len()])?
+        .iter()
+        .try_fold(dtype_bytes(dtype)?, |bytes, n| bytes.checked_mul(n.get()))
+        .ok_or_else(|| format!("{}: decoded source chunk size overflow", array.path()))?;
+    let scratch = chunk_bytes
+        .checked_mul(3)
+        .and_then(|n| n.checked_add((options.buffer_bytes / 8).checked_mul(2)?))
+        .and_then(|n| n.checked_add(CODEC_RESERVATION))
+        .ok_or("stack source reservation overflow")?;
+    if scratch > options.buffer_bytes {
+        return Err(format!("{}: decoded source chunk requires {scratch} reserved bytes, exceeding buffer_bytes {}; raise --buffer-mib or use smaller source chunks", array.path(), options.buffer_bytes).into());
+    }
+    Ok(chunk_bytes)
+}
+
+fn number_attr(attrs: &Map<String, Value>, key: &str, group: &str) -> Result<Option<f64>> {
+    attrs
+        .get(key)
+        .map(|v| {
+            v.as_f64()
+                .filter(|n| n.is_finite() && (key != "scale_factor" || *n != 0.))
+                .ok_or_else(|| {
+                    format!(
+                        "{group}/values: {key} must be a finite number{}",
+                        if key == "scale_factor" {
+                            " other than zero"
+                        } else {
+                            ""
+                        }
+                    )
+                    .into()
+                })
+        })
+        .transpose()
+}
+
+fn coordinate_matches(
+    array: &SourceArray,
+    origin: f64,
+    step: f64,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let length = array.shape()[0];
+    for start in (0..length).step_by(DEFAULT_CHUNK_EDGE as usize) {
+        check_cancelled(cancelled)?;
+        let count = DEFAULT_CHUNK_EDGE.min(length - start);
+        let subset = ArraySubset::new_with_start_shape(vec![start], vec![count])?;
+        let values = array
+            .retrieve_array_subset_opt::<Vec<f64>>(&subset, &serial())
+            .map_err(|e| {
+                format!(
+                    "{} coordinate range {start}..{}: {e}",
+                    array.path(),
+                    start + count
+                )
+            })?;
+        for (i, value) in values.iter().enumerate() {
+            let j = start + i as u64;
+            let expected = origin + (j as f64 + 0.5) * step;
+            if value.to_bits() != expected.to_bits() {
+                return Err(format!("{} coordinate {j} is {value}, inconsistent with native_grid transform ({expected})", array.path()).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn observation(
+    store: &Arc<FilesystemStore>,
+    input: &Path,
+    record: &Value,
+    options: Options,
+    metadata_bytes: &mut u64,
+    cancelled: &AtomicBool,
+) -> Result<Observation> {
     let group = record["group"]
         .as_str()
+        .filter(|g| !g.is_empty())
         .ok_or("output record has no group")?
         .to_owned();
-    if record.get("time_coordinate_role").is_some() {
-        return Err(
-            "annual-summary observations carry time bounds; this stack version does not stack them"
-                .into(),
-        );
+    if Path::new(&group)
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("{group}: group must be a relative path without traversal").into());
     }
     let datetime = record["datetime"]
         .as_str()
-        .ok_or("undated observation; a time axis needs a datetime")?
+        .ok_or("datetime must be an RFC3339 string")?
         .to_owned();
-    let time_ms = chrono::DateTime::parse_from_rfc3339(&datetime)
-        .map_err(|e| format!("datetime {datetime}: {e}"))?
-        .timestamp_millis();
+    let recorded_time = chrono::DateTime::parse_from_rfc3339(&datetime)
+        .map_err(|e| format!("{group}: datetime {datetime}: {e}"))?;
+    let time_ms = recorded_time.timestamp_millis();
     let shape = &record["dimensions"]["shape"];
     let (height, width) = match (shape[0].as_u64(), shape[1].as_u64(), shape[2].as_u64()) {
         (Some(1), Some(h), Some(w))
-            if record["dimensions"]["names"] == json!(["time", "y", "x"]) =>
+            if h > 0
+                && w > 0
+                && shape.as_array().is_some_and(|s| s.len() == 3)
+                && record["dimensions"]["names"] == json!(["time", "y", "x"]) =>
         {
             (h, w)
         }
         _ => {
             return Err(format!(
-                "{group}: expected one [time, y, x] raster observation, found dimensions {}",
-                record["dimensions"]
-            )
+            "{group}: expected one positive [time, y, x] raster observation, found dimensions {}",
+            record["dimensions"]
+        )
             .into())
         }
     };
     let grid = &record["native_grid"];
     let crs = grid["crs"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("{group}: no native CRS"))?
         .to_owned();
     let t: Vec<f64> = serde_json::from_value(grid["transform"].clone())
@@ -302,37 +578,245 @@ fn observation(store: &Arc<FilesystemStore>, record: &Value) -> Result<Observati
     let transform: [f64; 6] = t
         .try_into()
         .map_err(|_| format!("{group}: native transform needs six terms"))?;
-    let attrs = Group::open(store.clone(), &format!("/{group}"))?
+    if transform.iter().any(|n| !n.is_finite())
+        || transform[1] <= 0.
+        || transform[5] >= 0.
+        || transform[2] != 0.
+        || transform[4] != 0.
+    {
+        return Err(format!("{group}: native transform must be finite and north-up").into());
+    }
+    preflight_metadata(input, &group, metadata_bytes)?;
+    let attrs = Group::open(store.clone(), &format!("/{group}"))
+        .map_err(|e| format!("{group}: group metadata: {e}"))?
         .attributes()
         .clone();
-    let source = &attrs["source"];
-    let band = source["requested_band"]
+    let source = attrs
+        .get("source")
+        .filter(|s| s.is_object())
+        .ok_or_else(|| format!("{group}: source metadata is missing or is not an object"))?
+        .clone();
+    let asset_id = record["asset_id"]
         .as_str()
-        .ok_or_else(|| format!("{group}: source has no requested_band name"))?
+        .filter(|s| !s.is_empty())
+        .ok_or("output record has no asset_id")?
         .to_owned();
-    let values = Array::open(store.clone(), &format!("/{group}/values"))?;
-    for name in ["valid", "aoi_mask"] {
-        Array::open(store.clone(), &format!("/{group}/{name}"))
-            .map_err(|e| format!("{group}/{name}: {e}"))?;
+    for (holder, fields) in [("group", &attrs), ("source", source.as_object().unwrap())] {
+        if let Some(value) = fields.get("asset_id") {
+            if value.as_str() != Some(&asset_id) {
+                return Err(format!(
+                    "{group}: {holder} asset_id disagrees with output record asset_id {asset_id}"
+                )
+                .into());
+            }
+        }
+        if let Some(value) = fields.get("datetime") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{group}: {holder} datetime must be RFC3339 text"))?;
+            let actual = chrono::DateTime::parse_from_rfc3339(text)
+                .map_err(|e| format!("{group}: {holder} datetime: {e}"))?;
+            if actual != recorded_time {
+                return Err(format!("{group}: {holder} datetime {text} disagrees with output record datetime {datetime}").into());
+            }
+        }
+    }
+    let required = |key: &str| -> Result<String> {
+        source[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{group}: source has no {key} identity").into())
+    };
+    let band = required("requested_band")?;
+    let item_id = Some(required("item_id")?);
+    let collection = Some(required("collection")?);
+    let version = source["object_version"].as_str();
+    let etag = source["object_identity"]["etag"].as_str();
+    if version.zip(etag).is_some_and(|(a, b)| a != b) {
+        return Err(
+            format!("{group}: source object_version conflicts with object_identity.etag").into(),
+        );
+    }
+    let object_version = version
+        .or(etag)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let href = source["href"].as_str().map(str::to_owned);
+    if href
+        .as_ref()
+        .is_some_and(|h| h.starts_with("http://") || h.starts_with("https://"))
+        && object_version.is_none()
+    {
+        return Err(format!(
+            "{group}: remote source has no object_version or object_identity.etag pin"
+        )
+        .into());
+    }
+    if let Some(value) = attrs.get("crs") {
+        if value.as_str() != Some(&crs) {
+            return Err(format!("{group}: group CRS disagrees with native_grid.crs").into());
+        }
+    }
+    if let Some(value) = attrs.get("transform") {
+        let found: [f64; 6] = serde_json::from_value(value.clone())
+            .map_err(|e| format!("{group}: group transform: {e}"))?;
+        if found.map(f64::to_bits) != transform.map(f64::to_bits) {
+            return Err(
+                format!("{group}: group transform disagrees with native_grid.transform").into(),
+            );
+        }
+    }
+    let dtype = record["dtype"]
+        .as_str()
+        .ok_or_else(|| format!("{group}: output record has no dtype"))?
+        .to_owned();
+    if !["uint8", "uint16", "int16", "float32"].contains(&dtype.as_str()) {
+        return Err(format!("{group}: unsupported COG observation dtype {dtype}").into());
+    }
+    let mut quality = Vec::new();
+    if let Some(masks) = record.get("derived_masks") {
+        for mask in masks
+            .as_array()
+            .ok_or_else(|| format!("{group}: derived_masks must be an array"))?
+        {
+            let name = mask["dataset"]
+                .as_str()
+                .filter(|s| s.starts_with("quality_") && !s.contains('/'))
+                .ok_or_else(|| format!("{group}: derived mask has no valid quality_ dataset name"))?
+                .to_owned();
+            if quality.contains(&name) {
+                return Err(format!("{group}: duplicate derived mask {name}").into());
+            }
+            quality.push(name);
+        }
+    }
+    quality.sort();
+    let mut max_source_chunk_bytes = 0;
+    let mut open = |name: &str, shape: &[u64], dtype: &str, dims: &[&str]| -> Result<SourceArray> {
+        let relative = format!("{group}/{name}");
+        preflight_metadata(input, &relative, metadata_bytes)?;
+        let array = Array::open(store.clone(), &format!("/{relative}"))
+            .map_err(|e| format!("{relative}: {e}"))?;
+        max_source_chunk_bytes =
+            max_source_chunk_bytes.max(validate_array(&array, shape, dtype, dims, options)?);
+        crate::zarr_decode::local_observation(
+            store.clone(),
+            &relative,
+            serde_json::to_value(array.metadata())?,
+            json!(array.attributes()),
+            usize::try_from(options.buffer_bytes)
+                .map_err(|e| format!("buffer_bytes exceeds platform address space: {e}"))?,
+        )
+        .map_err(|e| format!("{relative}: bounded local source: {e}").into())
+    };
+    let values = open("values", &[1, height, width], &dtype, &["time", "y", "x"])?;
+    let nodata = record
+        .get("nodata")
+        .filter(|n| !n.is_null())
+        .map(|n| {
+            n.as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("{group}: nodata must be a finite number or null"))
+        })
+        .transpose()?;
+    if let Some(nodata) = nodata {
+        let metadata = serde_json::to_value(values.metadata())?;
+        if metadata["fill_value"].as_f64() != Some(nodata) {
+            return Err(format!(
+                "{group}/values: fill_value disagrees with output record nodata {nodata}"
+            )
+            .into());
+        }
+    }
+    for name in ["valid", "aoi_mask"]
+        .into_iter()
+        .chain(quality.iter().map(String::as_str))
+    {
+        open(name, &[1, height, width], "uint8", &["time", "y", "x"])?;
+    }
+    for (axis, len, origin, step) in [
+        ("x", width, transform[0], transform[1]),
+        ("y", height, transform[3], transform[5]),
+    ] {
+        let array = open(axis, &[len], "float64", &[axis])?;
+        coordinate_matches(&array, origin, step, cancelled)?;
+    }
+    let spatial = open("spatial_ref", &[], "int32", &[])?;
+    let spatial_attrs = spatial.attributes();
+    if !["crs", "crs_wkt", "spatial_ref"]
+        .iter()
+        .any(|key| spatial_attrs.get(*key).and_then(Value::as_str) == Some(&crs))
+    {
+        return Err(format!("{group}/spatial_ref: CRS disagrees with native_grid.crs").into());
+    }
+    if let Some(value) = spatial_attrs.get("GeoTransform") {
+        let terms = value
+            .as_str()
+            .ok_or_else(|| format!("{group}/spatial_ref: GeoTransform must be text"))?
+            .split_whitespace()
+            .map(str::parse::<f64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| format!("{group}/spatial_ref: GeoTransform: {e}"))?;
+        if terms.len() != 6
+            || !terms
+                .iter()
+                .zip(transform)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return Err(format!(
+                "{group}/spatial_ref: GeoTransform disagrees with native_grid.transform"
+            )
+            .into());
+        }
+    }
+    // Earlier synthetic/legacy observations may omit time; when present it
+    // must agree with the label used to sort and group the pixels.
+    let time_path = input.join(&group).join("time");
+    let has_time = match fs::symlink_metadata(&time_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", time_path.display()).into()),
+    };
+    if has_time {
+        let time = open("time", &[1], "int64", &["time"])?;
+        let expected = match time.attributes().get("units").and_then(Value::as_str) {
+            Some("nanoseconds since 1970-01-01 00:00:00") => recorded_time
+                .timestamp_nanos_opt()
+                .ok_or("time is outside nanosecond range")?,
+            Some("milliseconds since 1970-01-01 00:00:00") => time_ms,
+            other => return Err(format!("{group}/time: unsupported time units {other:?}").into()),
+        };
+        let stored = time
+            .retrieve_array_subset_opt::<Vec<i64>>(&time.subset_all(), &serial())
+            .map_err(|e| format!("{group}/time: {e}"))?;
+        if stored != [expected] {
+            return Err(format!(
+                "{group}/time: stored time disagrees with output record datetime {datetime}"
+            )
+            .into());
+        }
     }
     let v = values.attributes();
-    let mut quality: Vec<String> = record["derived_masks"]
-        .as_array()
-        .map(|masks| {
-            masks
-                .iter()
-                .filter_map(|m| m["dataset"].as_str().map(str::to_owned))
-                .collect()
+    let scale = number_attr(v, "scale_factor", &group)?;
+    let offset = number_attr(v, "add_offset", &group)?;
+    let units = v
+        .get("units")
+        .map(|u| {
+            u.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{group}/values: units must be text"))
         })
-        .unwrap_or_default();
-    quality.sort();
+        .transpose()?;
     Ok(Observation {
         group,
-        asset_id: record["asset_id"].as_str().unwrap_or_default().to_owned(),
-        item_id: source["item_id"].as_str().map(str::to_owned),
-        href: source["href"].as_str().map(str::to_owned),
-        object_version: source["object_version"].as_str().map(str::to_owned),
-        collection: source["collection"].as_str().map(str::to_owned),
+        asset_id,
+        item_id,
+        href,
+        object_version,
+        source,
+        source_record: record.clone(),
+        collection,
         band,
         datetime,
         time_ms,
@@ -340,26 +824,82 @@ fn observation(store: &Arc<FilesystemStore>, record: &Value) -> Result<Observati
         transform,
         height,
         width,
-        dtype: record["dtype"]
-            .as_str()
-            .ok_or("output record has no dtype")?
-            .to_owned(),
-        nodata: record["nodata"].as_f64(),
-        scale: v.get("scale_factor").and_then(Value::as_f64),
-        offset: v.get("add_offset").and_then(Value::as_f64),
-        units: v.get("units").and_then(Value::as_str).map(str::to_owned),
+        dtype,
+        nodata,
+        scale,
+        offset,
+        units,
         quality,
+        max_source_chunk_bytes,
     })
 }
 
-/// Metadata-only plan: stack keys, refusals and calibration breaks. The
-/// time-invariant AOI check reads masks and runs only in [`write`].
+/// Read metadata and coordinates to check stack keys, refusals and calibration
+/// transitions. Pixel arrays and the time-invariant AOI check run only in [`write`].
 pub fn plan(input: &Path) -> Result<Value> {
-    let (_, manifest_bytes, plan) = read_input(input)?;
+    let options = Options::default();
+    let (manifest_bytes, plan) = read_input(input, options, &AtomicBool::new(false))?;
+    let peak = admit_stacks(&plan, options)?;
     let mut summary = plan.summary();
     summary["input"] = json!({"path":input,"manifest_bytes":manifest_bytes});
     summary["aoi_check"] = json!("not run; write checks aoi_mask identity per stack");
+    summary["working_memory"] = memory_summary(options, peak);
     Ok(summary)
+}
+
+fn serial() -> CodecOptions {
+    let mut options = CodecOptions::default();
+    options.set_concurrent_target(1);
+    options.set_store_empty_chunks(true);
+    options
+}
+
+fn admit_stacks(plan: &Plan, options: Options) -> Result<u64> {
+    if options.chunk_edge == 0 || options.buffer_bytes == 0 {
+        return Err("stack chunk_edge and buffer_bytes must be positive".into());
+    }
+    let mut peak = 0;
+    for stack in &plan.stacks {
+        let o = plan.first(stack);
+        let area = options
+            .chunk_edge
+            .min(o.height)
+            .checked_mul(options.chunk_edge.min(o.width))
+            .ok_or("stack tile area overflow")?;
+        let band_bytes = dtype_bytes(&o.dtype)?
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(stack.bands.len() as u64))
+            .and_then(|n| n.checked_add(2))
+            .ok_or("stack band reservation overflow")?;
+        let source_chunk = stack
+            .slots
+            .iter()
+            .flatten()
+            .map(|&i| plan.observations[i].max_source_chunk_bytes)
+            .max()
+            .unwrap_or(0);
+        let reservation = area
+            .checked_mul(band_bytes)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(source_chunk.checked_mul(3)?))
+            .and_then(|n| n.checked_add((options.buffer_bytes / 8).checked_mul(2)?))
+            .and_then(|n| n.checked_add(CODEC_RESERVATION))
+            .ok_or("stack working reservation overflow")?;
+        if reservation > options.buffer_bytes {
+            return Err(format!("stack {} on {} requires {reservation} reserved bytes, exceeding buffer_bytes {}; reduce --chunk-edge or raise --buffer-mib", o.group, o.crs, options.buffer_bytes).into());
+        }
+        usize::try_from(reservation)
+            .map_err(|e| format!("stack reservation exceeds platform address space: {e}"))?;
+        peak = peak.max(reservation);
+    }
+    Ok(peak)
+}
+
+fn memory_summary(options: Options, peak: u64) -> Value {
+    json!({"buffer_bytes":options.buffer_bytes,"working_reservation_bytes":peak,
+        "encoded_source_object_limit_bytes":options.buffer_bytes/8,
+        "metadata_limit_bytes":MAX_METADATA_BYTES,"manifest_limit_bytes":MAX_MANIFEST_BYTES,
+        "scope":"serial copying, decoded source chunk, tile buffers and codec allowance; metadata separately bounded; not process RSS"})
 }
 
 fn numeric_codecs() -> Value {
@@ -403,11 +943,37 @@ fn fill(dtype: &str, nodata: Option<f64>) -> Value {
     }
 }
 
-fn bytes_of(array: &Array<FilesystemStore>, subset: &ArraySubset) -> Result<Vec<u8>> {
+fn source_array(input: &Arc<FilesystemStore>, path: &str, options: Options) -> Result<SourceArray> {
+    let array = Array::open(input.clone(), path).map_err(|e| format!("{path}: {e}"))?;
+    crate::zarr_decode::local_observation(
+        input.clone(),
+        path,
+        serde_json::to_value(array.metadata())?,
+        json!(array.attributes()),
+        usize::try_from(options.buffer_bytes)
+            .map_err(|e| format!("buffer_bytes exceeds platform address space: {e}"))?,
+    )
+    .map_err(|e| format!("{path}: bounded local source: {e}").into())
+}
+
+fn bytes_of(array: &SourceArray, subset: &ArraySubset) -> Result<Vec<u8>> {
     Ok(array
-        .retrieve_array_subset::<ArrayBytes<'static>>(subset)?
+        .retrieve_array_subset_opt::<ArrayBytes<'static>>(subset, &serial())
+        .map_err(|e| format!("{} subset {subset:?}: {e}", array.path()))?
         .into_fixed()?
         .to_vec())
+}
+
+fn mask_bytes(array: &SourceArray, subset: &ArraySubset) -> Result<Vec<u8>> {
+    let bytes = bytes_of(array, subset)?;
+    if bytes.iter().any(|b| *b > 1) {
+        return Err(format!(
+            "{} subset {subset:?}: mask must contain only 0 or 1",
+            array.path()
+        )
+        .into());
+    }
+    Ok(bytes)
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
@@ -439,31 +1005,27 @@ fn aoi_identical(
     store: &Arc<FilesystemStore>,
     plan: &Plan,
     s: &Stack,
-    edge: u64,
+    options: Options,
+    cancelled: &AtomicBool,
 ) -> Result<Option<String>> {
+    let edge = options.chunk_edge;
     let first = plan.first(s);
-    let reference = Array::open(store.clone(), &format!("/{}/aoi_mask", first.group))?;
-    let others = s
-        .slots
-        .iter()
-        .flatten()
-        .skip(1)
-        .map(|&i| {
-            Array::open(
-                store.clone(),
-                &format!("/{}/aoi_mask", plan.observations[i].group),
-            )
-            .map(|a| (i, a))
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for (y, x, h, w) in tiles(first.height, first.width, edge) {
-        let subset = plane(y, x, h, w)?;
-        let want = bytes_of(&reference, &subset)?;
-        for (i, array) in &others {
-            if bytes_of(array, &subset)? != want {
+    let reference = source_array(store, &format!("/{}/aoi_mask", first.group), options)?;
+    for &i in s.slots.iter().flatten().skip(1) {
+        check_cancelled(cancelled)?;
+        let array = source_array(
+            store,
+            &format!("/{}/aoi_mask", plan.observations[i].group),
+            options,
+        )?;
+        for (y, x, h, w) in tiles(first.height, first.width, edge) {
+            check_cancelled(cancelled)?;
+            let subset = plane(y, x, h, w)?;
+            let want = mask_bytes(&reference, &subset)?;
+            if mask_bytes(&array, &subset)? != want {
                 return Ok(Some(format!(
                     "aoi_mask of {} differs from {} on the same grid; the AOI must be time-invariant within a stack",
-                    plan.observations[*i].group, first.group
+                    plan.observations[i].group, first.group
                 )));
             }
         }
@@ -473,27 +1035,54 @@ fn aoi_identical(
 
 /// Rewrite a group's zarr.json with inline consolidated metadata for its
 /// children, so HTTP readers that cannot list can open the stack group.
-fn consolidate(stage: &Path, group: &str) -> Result<()> {
+fn consolidate(stage: &Path, output: &Arc<FilesystemStore>, group: &str) -> Result<()> {
     let dir = stage.join(group);
     let mut children = Map::new();
-    let mut names: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().join("zarr.json").is_file())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: directory entry: {e}", dir.display()))?;
+        if !entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?
+            .is_dir()
+        {
+            continue;
+        }
+        let path = entry.path().join("zarr.json");
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                names.push(entry.file_name().into_string().map_err(|_| {
+                    format!(
+                        "{}: metadata child name is not UTF-8",
+                        entry.path().display()
+                    )
+                })?)
+            }
+            Ok(_) => return Err(format!("{} is not a metadata file", path.display()).into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        }
+    }
     names.sort();
     for name in names {
         let path = dir.join(&name).join("zarr.json");
-        let child: Value = serde_json::from_slice(&fs::read(&path)?)
+        let child: Value = serde_json::from_slice(&read_bounded(&path, MAX_METADATA_BYTES)?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         children.insert(name, child);
     }
     let path = dir.join("zarr.json");
-    let mut metadata: Value = serde_json::from_slice(&fs::read(&path)?)
+    let mut metadata: Value = serde_json::from_slice(&read_bounded(&path, MAX_METADATA_BYTES)?)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     metadata["consolidated_metadata"] =
         json!({"kind":"inline","must_understand":false,"metadata":children});
-    fs::write(&path, serde_json::to_vec_pretty(&metadata)?)?;
+    // Use the transaction's synchronized writer handle, just like array/group
+    // metadata, so delayed write errors surface before that handle closes.
+    output
+        .set(
+            &StoreKey::new(format!("{group}/zarr.json"))?,
+            serde_json::to_vec_pretty(&metadata)?.into(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -503,29 +1092,47 @@ fn copy_coordinate(
     from: &str,
     to: &str,
     dimension: &str,
+    options: Options,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
-    let source = Array::open(input.clone(), from)?;
+    let source = source_array(input, from, options)?;
     let shape = source.shape().to_vec();
-    let mut attrs = Value::Object(source.attributes().clone());
+    let mut attrs = source.attributes().clone();
     let data_type = if shape.is_empty() { "int32" } else { "float64" };
     let dimensions: Vec<&str> = if shape.is_empty() {
         vec![]
     } else {
         vec![dimension]
     };
-    attrs.as_object_mut().unwrap().remove("_ARRAY_DIMENSIONS");
+    attrs.remove("_ARRAY_DIMENSIONS");
+    let chunks: Vec<u64> = shape.iter().map(|n| DEFAULT_CHUNK_EDGE.min(*n)).collect();
     let array = create(
         output,
         to,
         &shape,
-        &shape,
+        &chunks,
         data_type,
         json!(0),
         &dimensions,
-        attrs,
+        Value::Object(attrs),
     )?;
-    let bytes = bytes_of(&source, &source.subset_all())?;
-    array.store_array_subset(&array.subset_all(), ArrayBytes::new_flen(bytes))?;
+    if shape.is_empty() {
+        check_cancelled(cancelled)?;
+        let bytes = bytes_of(&source, &source.subset_all())?;
+        array.store_array_subset_opt(
+            &array.subset_all(),
+            ArrayBytes::new_flen(bytes),
+            &serial(),
+        )?;
+    } else {
+        for start in (0..shape[0]).step_by(DEFAULT_CHUNK_EDGE as usize) {
+            check_cancelled(cancelled)?;
+            let count = DEFAULT_CHUNK_EDGE.min(shape[0] - start);
+            let subset = ArraySubset::new_with_start_shape(vec![start], vec![count])?;
+            let bytes = bytes_of(&source, &subset)?;
+            array.store_array_subset_opt(&subset, ArrayBytes::new_flen(bytes), &serial())?;
+        }
+    }
     Ok(())
 }
 
@@ -535,9 +1142,10 @@ fn write_stack(
     plan: &Plan,
     s: &Stack,
     base: &str,
-    edge: u64,
+    options: Options,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    let edge = options.chunk_edge;
     let first = plan.first(s);
     let (n_time, n_band, height, width) = (
         s.slots.len() as u64,
@@ -553,7 +1161,8 @@ fn write_stack(
             slot.iter().map(move |&i| {
                 let o = &plan.observations[i];
                 json!({"t":t,"band":o.band,"asset_id":o.asset_id,"item_id":o.item_id,"href":o.href,
-                "object_version":o.object_version,"datetime":o.datetime,"source_group":o.group})
+                "object_version":o.object_version,"source":o.source,"source_record":o.source_record,
+                "datetime":o.datetime,"source_group":o.group})
             })
         })
         .collect();
@@ -572,6 +1181,8 @@ fn write_stack(
         &format!("/{}/x", first.group),
         &format!("{base}/x"),
         "x",
+        options,
+        cancelled,
     )?;
     copy_coordinate(
         input,
@@ -579,6 +1190,8 @@ fn write_stack(
         &format!("/{}/y", first.group),
         &format!("{base}/y"),
         "y",
+        options,
+        cancelled,
     )?;
     copy_coordinate(
         input,
@@ -586,6 +1199,8 @@ fn write_stack(
         &format!("/{}/spatial_ref", first.group),
         &format!("{base}/spatial_ref"),
         "",
+        options,
+        cancelled,
     )?;
     let time = create(
         output,
@@ -602,7 +1217,7 @@ fn write_stack(
         .iter()
         .map(|slot| plan.observations[slot[0]].time_ms)
         .collect();
-    time.store_array_subset(&time.subset_all(), &times)?;
+    time.store_array_subset_opt(&time.subset_all(), &times, &serial())?;
     let band = create(
         output,
         &format!("{base}/band"),
@@ -613,7 +1228,7 @@ fn write_stack(
         &["band"],
         json!({}),
     )?;
-    band.store_array_subset(&band.subset_all(), &s.bands)?;
+    band.store_array_subset_opt(&band.subset_all(), &s.bands, &serial())?;
     let ancillary = ["valid", "valid_all", "aoi_mask"]
         .iter()
         .map(|s| (*s).to_owned())
@@ -679,21 +1294,24 @@ fn write_stack(
             json!({"grid_mapping":"spatial_ref","flag_values":[0,1],"flag_meanings":"rejected accepted",
                 "long_name":format!("{name} per band, verbatim from each observation")}))
     }).collect::<Result<Vec<_>>>()?;
-    let reference_aoi = Array::open(input.clone(), &format!("/{}/aoi_mask", first.group))?;
+    let reference_aoi = source_array(input, &format!("/{}/aoi_mask", first.group), options)?;
     for (y, x, h, w) in tiles(height, width, edge) {
+        check_cancelled(cancelled)?;
         let subset = plane(y, x, h, w)?;
-        aoi.store_array_subset(
+        aoi.store_array_subset_opt(
             &ArraySubset::new_with_start_shape(vec![y, x], vec![h, w])?,
-            ArrayBytes::new_flen(bytes_of(&reference_aoi, &subset)?),
+            ArrayBytes::new_flen(mask_bytes(&reference_aoi, &subset)?),
+            &serial(),
         )?;
     }
     for (t, slot) in s.slots.iter().enumerate() {
         let open = |name: &str| {
             slot.iter()
                 .map(|&i| {
-                    Array::open(
-                        input.clone(),
+                    source_array(
+                        input,
                         &format!("/{}/{name}", plan.observations[i].group),
+                        options,
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
@@ -714,27 +1332,32 @@ fn write_stack(
             for array in &source_values {
                 buffer.extend(bytes_of(array, &subset)?);
             }
-            values.store_array_subset(&cube_subset, ArrayBytes::new_flen(buffer))?;
+            values.store_array_subset_opt(&cube_subset, ArrayBytes::new_flen(buffer), &serial())?;
             let mut masks = Vec::new();
             let mut all = vec![1u8; (h * w) as usize];
             for array in &source_valid {
-                let mask = bytes_of(array, &subset)?;
+                let mask = mask_bytes(array, &subset)?;
                 for (a, m) in all.iter_mut().zip(&mask) {
                     *a &= u8::from(*m != 0);
                 }
                 masks.extend(mask);
             }
-            valid.store_array_subset(&cube_subset, ArrayBytes::new_flen(masks))?;
-            valid_all.store_array_subset(
+            valid.store_array_subset_opt(&cube_subset, ArrayBytes::new_flen(masks), &serial())?;
+            valid_all.store_array_subset_opt(
                 &ArraySubset::new_with_start_shape(vec![t, y, x], vec![1, h, w])?,
                 ArrayBytes::new_flen(all),
+                &serial(),
             )?;
             for (output, sources) in quality.iter().zip(&source_quality) {
                 let mut buffer = Vec::new();
                 for array in sources {
-                    buffer.extend(bytes_of(array, &subset)?);
+                    buffer.extend(mask_bytes(array, &subset)?);
                 }
-                output.store_array_subset(&cube_subset, ArrayBytes::new_flen(buffer))?;
+                output.store_array_subset_opt(
+                    &cube_subset,
+                    ArrayBytes::new_flen(buffer),
+                    &serial(),
+                )?;
             }
         }
     }
@@ -749,15 +1372,80 @@ pub fn write(
     chunk_edge: u64,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Value> {
-    if chunk_edge == 0 {
-        return Err("stack chunk edge must be positive".into());
+    write_with_options(
+        input,
+        output,
+        Options {
+            chunk_edge,
+            ..Options::default()
+        },
+        cancelled,
+    )
+}
+
+fn reject_nested_output(input: &Path, output: &Path) -> Result<()> {
+    let input =
+        fs::canonicalize(input).map_err(|e| format!("stack input {}: {e}", input.display()))?;
+    let absolute = if output.is_absolute() {
+        output.to_owned()
+    } else {
+        std::env::current_dir()?.join(output)
+    };
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| format!("cannot resolve stack output {}", output.display()))?
+                        .to_owned(),
+                );
+                ancestor = ancestor
+                    .parent()
+                    .ok_or("stack output has no existing ancestor")?;
+            }
+            Err(e) => return Err(format!("stack output {}: {e}", ancestor.display()).into()),
+        }
     }
-    let (_, manifest_bytes, mut plan) = read_input(input)?;
+    let mut resolved = fs::canonicalize(ancestor)
+        .map_err(|e| format!("stack output ancestor {}: {e}", ancestor.display()))?;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    if resolved.starts_with(&input) {
+        return Err(format!(
+            "stack output {} must be outside input {}; input is read only",
+            output.display(),
+            input.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Like [`write`], with an explicit working-buffer reservation. It does not
+/// bound process RSS; metadata, runtime and filesystem caches have separate costs.
+pub fn write_with_options(
+    input: &Path,
+    output: &Path,
+    options: Options,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Value> {
+    check_cancelled(&cancelled)?;
+    if options.chunk_edge == 0 || options.buffer_bytes == 0 {
+        return Err("stack chunk_edge and buffer_bytes must be positive".into());
+    }
+    reject_nested_output(input, output)?;
+    let (manifest_bytes, mut plan) = read_input(input, options, &cancelled)?;
+    let peak = admit_stacks(&plan, options)?;
     let source = input_store(input)?;
     let mut kept = Vec::new();
     for s in std::mem::take(&mut plan.stacks) {
         check_cancelled(&cancelled)?;
-        match aoi_identical(&source, &plan, &s, chunk_edge)? {
+        match aoi_identical(&source, &plan, &s, options, &cancelled)? {
             None => kept.push(s),
             Some(reason) => {
                 let assets = s
@@ -780,9 +1468,15 @@ pub fn write(
         .into());
     }
     let transaction = Transaction::new(output)?;
-    let target = Arc::new(FilesystemStore::new(transaction.stage())?);
+    let mut filesystem_options = FilesystemStoreOptions::default();
+    filesystem_options.defer_device_flush(true);
+    let target = Arc::new(FilesystemStore::new_with_options(
+        transaction.stage(),
+        filesystem_options,
+    )?);
     let mut summary = plan.summary();
     summary["input"] = json!({"path":input,"manifest_bytes":manifest_bytes});
+    summary["working_memory"] = memory_summary(options, peak);
     let mut root = Group::new_with_metadata(
         target.clone(),
         "/",
@@ -801,11 +1495,16 @@ pub fn write(
     .store_metadata()?;
     for (k, s) in plan.stacks.iter().enumerate() {
         let base = format!("/stacks/{k}");
-        write_stack(&source, &target, &plan, s, &base, chunk_edge, &cancelled)?;
-        consolidate(transaction.stage(), &format!("stacks/{k}"))?;
+        write_stack(&source, &target, &plan, s, &base, options, &cancelled)
+            .map_err(|e| format!("stack {base}: {e}"))?;
+        consolidate(transaction.stage(), &target, &format!("stacks/{k}"))?;
     }
+    check_cancelled(&cancelled)?;
+    root.attributes_mut()
+        .insert("status".into(), json!("complete"));
+    root.store_metadata()?;
     let manifest = json!({"schema_version":1,"document_type":"stack_result","status":"complete",
-        "format":"zarr_v3","chunk_edge":chunk_edge,"summary":summary,
+        "format":"zarr_v3","chunk_edge":options.chunk_edge,"summary":summary,
         "completion":{"publication":"atomic no-replace sibling rename","input":"read only; never modified"}});
     target.set(
         &StoreKey::new("manifest.json")?,
@@ -839,6 +1538,8 @@ mod tests {
             item_id: Some(item.into()),
             href: None,
             object_version: None,
+            source: json!({}),
+            source_record: json!({}),
             collection: Some("sentinel-2-c1-l2a".into()),
             band: band.into(),
             datetime: datetime.into(),
@@ -855,6 +1556,7 @@ mod tests {
             offset: Some(-0.1),
             units: None,
             quality: vec![],
+            max_source_chunk_bytes: 24,
         }
     }
 
@@ -972,6 +1674,33 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_calibrations_are_ambiguous_not_chronological_breaks() {
+        let mut input = series();
+        let mut variants: Vec<_> = input
+            .iter()
+            .filter(|o| o.datetime.starts_with("2024-01-08"))
+            .cloned()
+            .collect();
+        for o in &mut variants {
+            o.offset = Some(0.);
+            o.asset_id.push_str("-reprocessed");
+            o.item_id = Some("reprocessed-item".into());
+        }
+        input.extend(variants);
+        let plan = plan_observations(input, vec![]);
+        let summary = plan.summary();
+        assert!(summary["calibration_breaks"].as_array().unwrap().is_empty());
+        assert_eq!(
+            summary["calibration_ambiguities"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            summary["calibration_ambiguities"][0]["datetime"],
+            "2024-01-08T15:10:00Z"
+        );
+    }
+
+    #[test]
     fn different_grids_split_without_a_calibration_break() {
         let mut input = series();
         for o in input
@@ -1083,7 +1812,7 @@ mod tests {
                 &format!("{base}/spatial_ref"),
                 &[],
                 "<i4",
-                json!({"crs_wkt":"EPSG:32718"}),
+                json!({"_ARRAY_DIMENSIONS":[],"crs_wkt":"EPSG:32718"}),
             );
             crs.store_array_subset(&crs.subset_all(), &[0i32]).unwrap();
             records.push(json!({"group":&base[1..],"asset_id":format!("{}-{}",f.item,f.band),"datetime":f.datetime,
@@ -1216,6 +1945,24 @@ mod tests {
             !output.exists(),
             "nothing is published when every stack is refused"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nonbinary_validity_is_an_integrity_error() {
+        let dir = root();
+        let input = dir.join("in.zarr");
+        fs::create_dir_all(&input).unwrap();
+        let mut f = fixtures();
+        f[0].valid[0] = 2;
+        write_fixture(&input, &f, "complete");
+        let output = dir.join("out.zarr");
+        let error = write(&input, &output, 2, Arc::new(AtomicBool::new(false)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("observations/000000/valid"), "{error}");
+        assert!(error.contains("only 0 or 1"), "{error}");
+        assert!(!output.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
