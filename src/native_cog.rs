@@ -219,6 +219,15 @@ impl Snapshots {
     fn session(&self, _: &Asset) -> Result<Option<range::Session>> {
         Ok(None)
     }
+    /// True when any source is reached through an authenticated session.
+    #[cfg(feature = "authenticated-http")]
+    pub(crate) fn authenticated(&self) -> bool {
+        !self.shared.sessions.is_empty()
+    }
+    #[cfg(not(feature = "authenticated-http"))]
+    pub(crate) fn authenticated(&self) -> bool {
+        false
+    }
     #[cfg(feature = "authenticated-http")]
     pub(crate) fn resolve_authenticated(
         &self,

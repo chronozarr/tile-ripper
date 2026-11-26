@@ -1039,7 +1039,24 @@ pub fn prepare_unit(unit: &crate::units::Unit) -> Result<Prepared> {
     if crate::cog::backend_from_environment()? != crate::cog::Backend::Native {
         return fail("work units require the native COG backend; set TILE_RIPPER_COG_BACKEND=native or build without the gdal feature");
     }
-    let request = &unit.request;
+    let signed = if unit
+        .sources
+        .iter()
+        .any(|source| source.access == crate::units::Access::PlanetaryComputer)
+    {
+        let client = crate::products::client()?;
+        unit.signed_request(|href| crate::products::planetary_signature(&client, href))
+            .map_err(|e| safe_error(&unit.request, "sign unit", e))?
+    } else {
+        unit.request.clone()
+    };
+    prepare_signed_unit(unit, &signed)
+}
+/// Prepare a validated unit against `request`, the unit's request with any
+/// signed locators in place. Identities and header pages are bound to the
+/// locator actually read, so everything here uses `request`.
+#[cfg(feature = "native-cog")]
+fn prepare_signed_unit(unit: &crate::units::Unit, request: &Request) -> Result<Prepared> {
     let prepared = (|| -> Result<Prepared> {
         let Source::Assets { assets } = &request.source else {
             unreachable!("validated work unit")

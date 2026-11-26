@@ -8,7 +8,8 @@
 //! TIFF header pages) so the worker issues only conditional tile reads, and any
 //! provider grid convention the driver's product checks admitted.
 use crate::{
-    acquisition::Prepared, cog, fail, model::*, spatial::NativeSelection, ExecutionReport, Result,
+    acquisition::Prepared, cog, fail, model::*, products::routing, spatial::NativeSelection,
+    ExecutionReport, Result,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,26 @@ pub struct UnitSource {
     /// the standard UTM hemisphere rules apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_convention: Option<GridConvention>,
+    /// Access the worker must arrange for this asset's canonical locator.
+    #[serde(default, skip_serializing_if = "Access::is_anonymous")]
+    pub access: Access,
+}
+/// How a worker reaches a remote asset. Units carry no credentials: a source
+/// that needs authorization names it here and the worker obtains it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Plain requests, or a local file.
+    #[default]
+    Anonymous,
+    /// The worker signs the canonical Planetary Computer blob URL with the
+    /// public signing service before reading it.
+    PlanetaryComputer,
+}
+impl Access {
+    fn is_anonymous(&self) -> bool {
+        *self == Access::Anonymous
+    }
 }
 /// Product-specific native grid conventions a unit can carry. The driver
 /// admits one only after its product-identity checks pass; the worker checks
@@ -76,6 +97,7 @@ pub struct UnitEstimate {
 
 struct Piece<'a> {
     asset: &'a Asset,
+    access: Access,
     window: Window,
     payload: u64,
     tiles: usize,
@@ -96,6 +118,56 @@ fn host(asset: &Asset) -> Result<String> {
     } else {
         Ok("local".into())
     }
+}
+/// The canonical locator a unit carries for one bound asset, and the access a
+/// worker needs to read it. A Planetary Computer SAS URL is reduced to its
+/// canonical blob URL; any other query string or credential is refused.
+fn canonical(asset: &Asset) -> Result<(String, Access)> {
+    if !cog::remote(&asset.locator) {
+        return Ok((asset.locator.clone(), Access::Anonymous));
+    }
+    let refused = || -> Result<(String, Access)> {
+        Err(format!(
+            "asset {} has a signed or credentialed locator; work units do not yet support signed or authenticated sources other than Planetary Computer signing, fetch this request in one process",
+            asset.id
+        )
+        .into())
+    };
+    let mut url = reqwest::Url::parse(&asset.locator)
+        .map_err(|_| format!("asset {} locator is not a valid URL", asset.id))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return refused();
+    }
+    if url.query().is_none() {
+        return Ok((asset.locator.clone(), Access::Anonymous));
+    }
+    url.set_query(None);
+    let stripped = url.to_string();
+    if routing::validate_planetary_object(&stripped).is_ok()
+        && routing::validate_signature(&stripped, &asset.locator).is_ok()
+    {
+        Ok((stripped, Access::PlanetaryComputer))
+    } else {
+        refused()
+    }
+}
+/// The request every unit of a job is cut from: callback sink and canonical
+/// locators, with the access each asset needs. The job digest and unit ids are
+/// computed from it, so they do not change when the same sources are signed
+/// again and contain nothing derived from a signature.
+fn unit_base(request: &Request) -> Result<(Request, BTreeMap<String, Access>)> {
+    let mut base = request.clone();
+    base.sink = Sink::Callback;
+    let Source::Assets { assets } = &mut base.source else {
+        return fail("work units require bound assets");
+    };
+    let mut access = BTreeMap::new();
+    for asset in assets.iter_mut() {
+        let (locator, needs) = canonical(asset)?;
+        asset.locator = locator;
+        access.insert(asset.id.clone(), needs);
+    }
+    Ok((base, access))
 }
 fn payload(layout: &Layout, window: &Window) -> (u64, usize) {
     let tiles = cog::tiles(layout, window);
@@ -135,19 +207,23 @@ impl Prepared {
     /// Split this prepared acquisition into independent work units of about
     /// `target_bytes` compressed payload each. Units never mix hosts.
     ///
-    /// Supported today: native-backend COG sources reached anonymously or on
-    /// local disk. The whole job is planned in memory first.
+    /// Supported today: native-backend COG sources reached anonymously, on
+    /// local disk, or through Planetary Computer signing. Units carry the
+    /// canonical URL and each worker signs it again. The whole job is planned
+    /// in memory first.
     pub fn units(&self, target_bytes: u64) -> Result<Vec<Unit>> {
         if target_bytes == 0 {
             return fail("work unit target size must be positive");
         }
         let (request, plan, sources) = self.bound()?;
-        let Source::Assets { assets } = &request.source else {
-            return fail("work units require bound assets");
-        };
-        let mut base = request.clone();
-        base.sink = Sink::Callback;
+        if sources.native.authenticated() {
+            return fail("work units do not yet support authenticated (Earthdata) sources; fetch this request in one process");
+        }
+        let (base, access) = unit_base(request)?;
         let job = digest(&serde_json::to_vec(&base)?);
+        let Source::Assets { assets } = &base.source else {
+            unreachable!("unit_base requires bound assets")
+        };
         let mut pieces = Vec::new();
         for asset in assets {
             let mut selected = plan.selected.iter().filter(|s| s.asset_id == asset.id);
@@ -156,16 +232,6 @@ impl Prepared {
             };
             if asset.format != Format::Cog {
                 return fail("work units currently cover COG sources only");
-            }
-            if cog::remote(&asset.locator) {
-                let url = reqwest::Url::parse(&asset.locator)?;
-                if url.query().is_some() || !url.username().is_empty() || url.password().is_some() {
-                    return Err(format!(
-                        "asset {} has a signed or credentialed locator; work units do not yet support signed or authenticated sources, fetch this request in one process",
-                        asset.id
-                    )
-                    .into());
-                }
             }
             if selected.any(|other| other.window != first.window) {
                 return fail("work units require one native window per asset");
@@ -178,6 +244,7 @@ impl Prepared {
                 let (payload, tiles) = payload(layout, &window);
                 pieces.push(Piece {
                     asset,
+                    access: access[&asset.id],
                     window,
                     payload,
                     tiles,
@@ -264,6 +331,7 @@ fn build(
             bytes,
             pages,
             grid_convention,
+            access: piece.access,
         });
     }
     let mut unit = Unit {
@@ -338,6 +406,16 @@ impl Unit {
             } else if source.bytes.is_some() || !source.pages.is_empty() {
                 return fail("work unit local asset must not carry remote metadata");
             }
+            if source.access == Access::PlanetaryComputer
+                && (!cog::remote(&asset.locator)
+                    || routing::validate_planetary_object(&asset.locator).is_err())
+            {
+                return Err(format!(
+                    "work unit asset {} asks for Planetary Computer access but its locator is not an admitted Planetary Computer object; plan the unit again",
+                    asset.id
+                )
+                .into());
+            }
         }
         if self.id != self.body_digest()? {
             return fail(
@@ -345,6 +423,40 @@ impl Unit {
             );
         }
         Ok(())
+    }
+    /// The unit's request with each Planetary Computer source signed for
+    /// this worker. `fetch` asks the signing service for one canonical URL;
+    /// its answer must keep the exact admitted object or the unit fails. One
+    /// grant is fetched per container and reused within this call only.
+    pub(crate) fn signed_request(
+        &self,
+        mut fetch: impl FnMut(&str) -> Result<String>,
+    ) -> Result<Request> {
+        let mut request = self.request.clone();
+        let Source::Assets { assets } = &mut request.source else {
+            return fail("work units require bound assets");
+        };
+        let mut signatures = routing::PlanetarySignatures::default();
+        for asset in assets.iter_mut() {
+            let access = self
+                .sources
+                .iter()
+                .find(|source| source.asset_id == asset.id)
+                .map(|source| source.access);
+            if access != Some(Access::PlanetaryComputer) {
+                continue;
+            }
+            let canonical = asset.locator.clone();
+            asset.locator = signatures
+                .sign_unit_object(&canonical, || fetch(&canonical))
+                .map_err(|e| {
+                    format!(
+                        "work unit asset {} could not be signed on Planetary Computer: {e}; run the unit again later or plan it again",
+                        asset.id
+                    )
+                })?;
+        }
+        Ok(request)
     }
     pub(crate) fn sizes(&self) -> BTreeMap<String, u64> {
         self.sources
@@ -603,5 +715,206 @@ mod tests {
             let error = out_of_range.validate().err().unwrap().to_string();
             assert!(error.contains("zones run 1 to 60"), "{error}");
         }
+    }
+
+    const PC_A: &str = "https://hls2euwest.blob.core.windows.net/hls2/S30/18/M/VS/2025/07/13/HLS.S30.T18MVS.2025194T151729.v2.0/HLS.S30.T18MVS.2025194T151729.v2.0.B04.tif";
+    const PC_B: &str = "https://hls2euwest.blob.core.windows.net/hls2/S30/18/M/VS/2025/07/18/HLS.S30.T18MVS.2025199T151721.v2.0/HLS.S30.T18MVS.2025199T151721.v2.0.B04.tif";
+    fn sas(canonical: &str, sig: &str) -> String {
+        format!("{canonical}?sp=rl&sr=c&sig={sig}&se=2099-01-01T00%3A00%3A00Z&sv=2024-05-04")
+    }
+    fn remote(id: &str, locator: &str) -> Asset {
+        Asset {
+            id: id.into(),
+            locator: locator.into(),
+            format: Format::Cog,
+            datetime: None,
+            etag: Some("\"0x8DDC77CCDFA0AD4\"".into()),
+        }
+    }
+    fn with_assets(assets: Vec<Asset>) -> Request {
+        let mut r = request();
+        r.source = Source::Assets { assets };
+        r
+    }
+
+    #[test]
+    fn planetary_signatures_are_reduced_to_canonical_urls_for_the_job() {
+        let signed = |sig: &str| {
+            with_assets(vec![
+                remote("a", &sas(PC_A, sig)),
+                remote("b", &sas(PC_B, sig)),
+                asset(SOUTH),
+            ])
+        };
+        let (first, access) = unit_base(&signed("first-signature")).unwrap();
+        let (second, _) = unit_base(&signed("second-signature")).unwrap();
+        let Source::Assets { assets } = &first.source else {
+            unreachable!()
+        };
+        assert_eq!(assets[0].locator, PC_A);
+        assert_eq!(assets[1].locator, PC_B);
+        assert_eq!(assets[2].locator, asset(SOUTH).locator);
+        assert_eq!(access["a"], Access::PlanetaryComputer);
+        assert_eq!(access["b"], Access::PlanetaryComputer);
+        assert_eq!(access[SOUTH], Access::Anonymous);
+        let text = serde_json::to_string(&first).unwrap();
+        assert!(
+            !text.contains("sig=") && !text.contains("signature"),
+            "{text}"
+        );
+        assert_eq!(text, serde_json::to_string(&second).unwrap());
+        assert_eq!(
+            digest(&serde_json::to_vec(&first).unwrap()),
+            digest(&serde_json::to_vec(&second).unwrap())
+        );
+    }
+
+    #[test]
+    fn only_valid_planetary_signatures_are_canonicalised() {
+        for locator in [
+            // Not an admitted Planetary Computer object.
+            sas("https://example.blob.core.windows.net/hls2/S30/a.tif", "x"),
+            sas(
+                "https://hls2euwest.blob.core.windows.net/hls/S30/a.tif",
+                "x",
+            ),
+            // Admitted object, but not a qualified read grant.
+            sas(PC_A, "x").replace("sp=rl", "sp=rlw"),
+            sas(PC_A, "x").replace("2099", "2000"),
+            format!("{PC_A}?token=x"),
+            PC_A.replace("https://", "https://user:pass@"),
+        ] {
+            let error = canonical(&remote("a", &locator)).err().unwrap().to_string();
+            assert!(error.contains("signed or credentialed locator"), "{error}");
+            assert!(
+                !error.contains("sig=") && !error.contains("pass"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            canonical(&remote("a", PC_A)).unwrap(),
+            (PC_A.to_string(), Access::Anonymous)
+        );
+    }
+
+    #[test]
+    fn validation_admits_planetary_access_only_on_canonical_planetary_objects() {
+        let anonymous = driver().units(1).unwrap().remove(0);
+        let text = serde_json::to_string(&anonymous).unwrap();
+        assert!(!text.contains("access"), "{text}");
+        anonymous.validate().unwrap();
+
+        let planetary = |locator: &str| {
+            let mut unit = anonymous.clone();
+            unit.request.source = Source::Assets {
+                assets: vec![remote(&unit.sources[0].asset_id, locator)],
+            };
+            unit.sources[0].bytes = Some(1 << 20);
+            unit.sources[0].access = Access::PlanetaryComputer;
+            reseal(&mut unit);
+            unit
+        };
+        let unit = planetary(PC_A);
+        unit.validate().unwrap();
+        let text = serde_json::to_string(&unit).unwrap();
+        assert!(text.contains(r#""access":"planetary_computer""#), "{text}");
+        through_json(&unit).validate().unwrap();
+
+        for locator in [
+            "https://example.com/hls2/S30/a.tif".to_string(),
+            "https://hls2euwest.blob.core.windows.net/other/a.tif".to_string(),
+        ] {
+            let error = planetary(&locator).validate().err().unwrap().to_string();
+            assert!(
+                error.contains("not an admitted Planetary Computer object"),
+                "{error}"
+            );
+        }
+        let error = planetary(&sas(PC_A, "x"))
+            .validate()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("without query strings"), "{error}");
+
+        let mut local = anonymous.clone();
+        local.sources[0].access = Access::PlanetaryComputer;
+        reseal(&mut local);
+        let error = local.validate().err().unwrap().to_string();
+        assert!(
+            error.contains("not an admitted Planetary Computer object"),
+            "{error}"
+        );
+    }
+
+    fn mixed_unit() -> Unit {
+        let mut unit = driver().units(1).unwrap().remove(0);
+        let local = unit.sources[0].clone();
+        unit.request.source = Source::Assets {
+            assets: vec![remote("a", PC_A), remote("b", PC_B), asset(&local.asset_id)],
+        };
+        let source = |id: &str| UnitSource {
+            asset_id: id.into(),
+            bytes: Some(1 << 20),
+            access: Access::PlanetaryComputer,
+            ..local.clone()
+        };
+        unit.sources = vec![source("a"), source("b"), local];
+        unit
+    }
+
+    #[test]
+    fn workers_sign_planetary_sources_only_and_once_per_container() {
+        let unit = mixed_unit();
+        let mut calls = Vec::new();
+        let signed = unit
+            .signed_request(|href| {
+                calls.push(href.to_string());
+                Ok(sas(href, "worker-signature"))
+            })
+            .unwrap();
+        assert_eq!(calls, [PC_A], "one container grant serves both objects");
+        let Source::Assets { assets } = &signed.source else {
+            unreachable!()
+        };
+        assert_eq!(assets[0].locator, sas(PC_A, "worker-signature"));
+        assert_eq!(
+            reqwest::Url::parse(&assets[1].locator).unwrap().path(),
+            reqwest::Url::parse(PC_B).unwrap().path()
+        );
+        assert!(assets[1].locator.contains("sig=worker-signature"));
+        let Source::Assets { assets: original } = &unit.request.source else {
+            unreachable!()
+        };
+        assert_eq!(assets[2].locator, original[2].locator);
+        // The unit itself never holds a signature.
+        assert!(!serde_json::to_string(&unit).unwrap().contains("sig="));
+    }
+
+    #[test]
+    fn a_signer_that_moves_the_object_is_refused_without_echoing_it() {
+        let unit = mixed_unit();
+        for moved in [
+            sas(&PC_A.replace("hls2euwest", "evil"), "LEAKED-SIGNATURE"),
+            sas(&PC_A.replace("B04", "B05"), "LEAKED-SIGNATURE"),
+            sas(PC_A, "LEAKED-SIGNATURE").replace("sp=rl", "sp=rlw"),
+        ] {
+            let error = unit.signed_request(|_| Ok(moved.clone())).err().unwrap();
+            let error = acquisition::safe_error(&unit.request, "sign unit", error).to_string();
+            assert!(error.contains("could not be signed"), "{error}");
+            assert!(!error.contains("LEAKED-SIGNATURE"), "{error}");
+            assert!(!error.contains("sig="), "{error}");
+        }
+        let mut unadmitted = mixed_unit();
+        let Source::Assets { assets } = &mut unadmitted.request.source else {
+            unreachable!()
+        };
+        assets[0].locator = "https://example.com/hls2/S30/a.tif".into();
+        let error = unadmitted
+            .signed_request(|_| panic!("an unadmitted object must not reach the signer"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("signing policy"), "{error}");
     }
 }

@@ -316,3 +316,67 @@ fn signed_locators_are_refused_by_the_driver() {
     );
     assert!(!error.contains("test-only"), "{error}");
 }
+
+/// Live and read-only: two southern HLS S30 scenes of one band over a ~3 km
+/// reach of the Ucayali River (inside the bench/hls_river_30day.py AOI), on
+/// Planetary Computer. Run with
+/// `cargo test --locked --no-default-features --features native-cog --test units -- --ignored --nocapture planetary_computer_units_match_the_unsplit_job`.
+#[test]
+#[ignore = "live: reads public Planetary Computer HLS data and its signing service"]
+fn planetary_computer_units_match_the_unsplit_job() {
+    let request: products::ProductRequest = serde_json::from_value(serde_json::json!({
+        "product": "hls-s30",
+        "provider": "planetary_computer",
+        "aoi": {"kind": "bounds", "crs": "EPSG:4326", "bbox": [-75.04, -7.65, -75.01, -7.62]},
+        "start": "2025-07-12T00:00:00Z",
+        "end": "2025-07-19T23:59:59Z",
+        "bands": ["B04"],
+        "max_observations": 2
+    }))
+    .unwrap();
+    let collect = |prepared: &acquisition::Prepared,
+                   pixels: &mut BTreeMap<(String, usize, usize), i16>| {
+        prepared
+            .execute(|chunk| {
+                let values = chunk.pixels.as_i16().ok_or("expected Int16")?;
+                for row in 0..chunk.window.height {
+                    for column in 0..chunk.window.width {
+                        let key = (
+                            chunk.asset_id.clone(),
+                            chunk.window.x + column,
+                            chunk.window.y + row,
+                        );
+                        let value = values[row * chunk.window.width + column];
+                        assert!(pixels.insert(key, value).is_none(), "pixel delivered twice");
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+    };
+    let prepared = products::prepare(&request, &mut LayoutCache::default()).unwrap();
+    let mut whole = BTreeMap::new();
+    let report = collect(&prepared, &mut whole);
+    assert!(!whole.is_empty());
+
+    let units = prepared.units(1).unwrap();
+    let mut pieces = BTreeMap::new();
+    let mut unit_requests = Vec::new();
+    for unit in &units {
+        let text = serde_json::to_string(unit).unwrap();
+        assert!(!text.contains("sig="), "unit carries a signature");
+        assert!(text.contains(r#""access":"planetary_computer""#), "{text}");
+        assert!(text.contains(r#""kind":"extended_northern_utm""#), "{text}");
+        let unit: Unit = serde_json::from_str(&text).unwrap();
+        let worker = collect(&acquisition::prepare_unit(&unit).unwrap(), &mut pieces);
+        let receipt = unit.receipt(&worker);
+        assert_eq!(receipt["status"], "complete");
+        unit_requests.push(receipt["source_data_requests"].clone());
+    }
+    assert_eq!(whole, pieces);
+    eprintln!(
+        "units: {}; source data requests: unsplit {:?}, per unit {unit_requests:?}",
+        units.len(),
+        report.source_data_requests
+    );
+}

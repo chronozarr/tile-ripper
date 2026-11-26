@@ -92,7 +92,7 @@ pub struct Catalog {
     pub metadata_reservation_bytes: usize,
     pub seconds: f64,
 }
-fn client() -> Result<Client> {
+pub(crate) fn client() -> Result<Client> {
     Ok(Client::builder()
         .timeout(Duration::from_secs(45))
         .connect_timeout(Duration::from_secs(10))
@@ -1311,23 +1311,74 @@ pub(crate) fn hls_pc_extended_northern_grid(
     Ok(zone)
 }
 
+/// Why one signing attempt failed, so the retry policy can tell transient
+/// failures from final ones.
+enum SigningFailure {
+    Transport,
+    Status(u16),
+    Invalid(Box<dyn std::error::Error + Send + Sync>),
+}
+/// Waits between the four signing attempts.
+const SIGNING_BACKOFF_SECONDS: [u64; 3] = [1, 2, 4];
+/// Run `attempt` until it succeeds, retrying transport failures, HTTP 429 and
+/// 5xx after the backoff waits. Other failures end the retry at once.
+fn retry_signing<T>(
+    mut attempt: impl FnMut() -> std::result::Result<T, SigningFailure>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T> {
+    let mut waits = SIGNING_BACKOFF_SECONDS.iter();
+    loop {
+        let failure = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(failure) => failure,
+        };
+        let transient = match &failure {
+            SigningFailure::Transport => true,
+            SigningFailure::Status(status) => *status == 429 || *status >= 500,
+            SigningFailure::Invalid(_) => false,
+        };
+        match waits.next() {
+            Some(seconds) if transient => sleep(Duration::from_secs(*seconds)),
+            _ => {
+                return Err(match failure {
+                    SigningFailure::Transport => "signing transport failed".into(),
+                    SigningFailure::Status(status) => {
+                        format!("product catalog/signing HTTP status {status}").into()
+                    }
+                    SigningFailure::Invalid(error) => error,
+                })
+            }
+        }
+    }
+}
+/// Ask the public Planetary Computer signer for one canonical object. The
+/// result is untrusted until `PlanetarySignatures` validates it.
+pub(crate) fn planetary_signature(c: &Client, href: &str) -> Result<String> {
+    let mut signer = Url::parse("https://planetarycomputer.microsoft.com/api/sas/v1/sign")?;
+    signer.query_pairs_mut().append_pair("href", href);
+    retry_signing(
+        || {
+            let response = c
+                .get(signer.clone())
+                .send()
+                .map_err(|_| SigningFailure::Transport)?;
+            if !response.status().is_success() {
+                return Err(SigningFailure::Status(response.status().as_u16()));
+            }
+            let v = read_json(response).map_err(SigningFailure::Invalid)?;
+            let signed = text(&v, "href").map_err(SigningFailure::Invalid)?;
+            Ok(signed.to_owned())
+        },
+        std::thread::sleep,
+    )
+}
 fn signed_planetary(
     c: &Client,
     signatures: &mut routing::PlanetarySignatures,
     product: &str,
     href: &str,
 ) -> Result<String> {
-    let result = signatures.sign(product, href, || {
-        let mut signer = Url::parse("https://planetarycomputer.microsoft.com/api/sas/v1/sign")?;
-        signer.query_pairs_mut().append_pair("href", href);
-        let v = read_json(
-            c.get(signer)
-                .send()
-                .map_err(|_| "signing transport failed")?,
-        )?;
-        let signed = text(&v, "href")?;
-        Ok(signed.into())
-    });
+    let result = signatures.sign(product, href, || planetary_signature(c, href));
     result.map_err(|error| {
         let alternative = if product.starts_with("hls-") {
             " For a different qualified route, explicitly create a fresh --provider earthdata plan with --auth earthdata --netrc PRIVATE_FILE; supplied observations must be explicitly rediscovered against that provider."
@@ -2095,5 +2146,68 @@ mod wave2_identity_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod signing_retry_tests {
+    use super::*;
+
+    /// Run the retry policy over scripted attempt outcomes, recording the
+    /// number of attempts and the requested sleeps.
+    fn script(
+        outcomes: Vec<std::result::Result<&'static str, SigningFailure>>,
+    ) -> (Result<&'static str>, usize, Vec<u64>) {
+        let mut outcomes = outcomes.into_iter();
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = retry_signing(
+            || {
+                attempts += 1;
+                outcomes.next().expect("no more scripted attempts")
+            },
+            |wait| sleeps.push(wait.as_secs()),
+        );
+        (result, attempts, sleeps)
+    }
+
+    #[test]
+    fn rate_limits_are_retried_after_a_backoff() {
+        let (result, attempts, sleeps) =
+            script(vec![Err(SigningFailure::Status(429)), Ok("signed")]);
+        assert_eq!(result.unwrap(), "signed");
+        assert_eq!((attempts, sleeps), (2, vec![1]));
+        let (result, attempts, sleeps) = script(vec![
+            Err(SigningFailure::Transport),
+            Err(SigningFailure::Transport),
+            Ok("signed"),
+        ]);
+        assert_eq!(result.unwrap(), "signed");
+        assert_eq!((attempts, sleeps), (3, vec![1, 2]));
+    }
+
+    #[test]
+    fn server_errors_stop_after_four_attempts() {
+        let (result, attempts, sleeps) = script(vec![
+            Err(SigningFailure::Status(503)),
+            Err(SigningFailure::Status(504)),
+            Err(SigningFailure::Status(500)),
+            Err(SigningFailure::Status(502)),
+        ]);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("HTTP status 502"), "{error}");
+        assert_eq!((attempts, sleeps), (4, vec![1, 2, 4]));
+    }
+
+    #[test]
+    fn other_client_errors_and_invalid_answers_are_not_retried() {
+        let (result, attempts, sleeps) = script(vec![Err(SigningFailure::Status(403))]);
+        assert!(result.unwrap_err().to_string().contains("HTTP status 403"));
+        assert_eq!((attempts, sleeps), (1, vec![]));
+        let (result, attempts, _) = script(vec![Err(SigningFailure::Invalid(
+            "catalog missing href".into(),
+        ))]);
+        assert_eq!(result.unwrap_err().to_string(), "catalog missing href");
+        assert_eq!(attempts, 1);
     }
 }

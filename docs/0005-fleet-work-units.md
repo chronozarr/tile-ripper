@@ -37,7 +37,8 @@ that any worker can run with no state shared between workers.
     {"asset_id": "...", "bytes": 104857600,
      "window": {"x": 0, "y": 4096, "width": 1024, "height": 1024},
      "pages": [{"offset": 0, "data": "<base64 of one 4 KiB header page>"}],
-     "grid_convention": {"kind": "extended_northern_utm", "zone": 18}}
+     "grid_convention": {"kind": "extended_northern_utm", "zone": 18},
+     "access": "planetary_computer"}
   ],
   "estimate": {"payload_bytes": 5210344, "tiles": 4}
 }
@@ -63,8 +64,21 @@ that any worker can run with no state shared between workers.
 - `id` is a hash of the body. Identical work has the same id; an edited unit is
   refused.
 - Locators are canonical URLs. A unit with a query string or credentials in a
-  locator is refused, and the driver refuses to split a job whose locators
-  carry them.
+  locator is refused.
+- `sources[].access` says how a worker reaches the asset. Absent means
+  `anonymous` (plain requests, or a local file). `planetary_computer` means
+  the worker signs the canonical blob URL itself before reading it. The unit
+  never carries a signature.
+- The driver reduces a Planetary Computer SAS locator to its canonical blob
+  URL and tags the source `planetary_computer`, only when that URL is an
+  object some product's Planetary Computer route admits (exact host and path
+  prefix, HTTPS, no port) and the SAS query passes the same grant checks as
+  ordinary preparation. Any other signed or credentialed locator is refused,
+  and a job with authenticated (Earthdata) sources is refused. `job` and `id`
+  are computed from canonical locators, so they are the same for every signing
+  of the same sources.
+- A worker refuses a unit that tags a source `planetary_computer` when its
+  locator is not such an admitted object.
 
 The first design sketch shipped a JSON layout. That cannot drive the TIFF
 decoder, and the reader already kept version-bound header pages in memory for
@@ -80,6 +94,19 @@ before execution and after it, and reads the TIFF header. A unit worker:
 - sends `If-Match: <etag>` on every tile range request, as the reader already
   did. A changed object fails the request and the unit fails without
   delivering chunks.
+
+For `planetary_computer` sources the worker first signs each canonical URL
+with the public signing service (one unauthenticated GET per container per
+unit; a container grant is reused for other objects in that container within
+the unit). The signed URL must keep the canonical scheme, host, port and path
+and carry a read-only grant that has not expired, or the unit fails. Identity
+pinning, header pages, planning and the window check all use the signed
+request, because the reader binds them to the locator it reads. Error messages
+are scrubbed of URLs and query values.
+
+Signing, in units and in ordinary preparation, retries a transport failure,
+HTTP 429 or 5xx up to four attempts in total, waiting 1, 2 and 4 seconds.
+Other HTTP errors and invalid answers fail at once.
 
 Measured on the loopback test fixture (one 2 KiB COG, one coalesced tile
 group): the ordinary path issues five requests (three HEAD, one header GET,
@@ -104,8 +131,13 @@ CLI:
 
 ```sh
 tile-ripper units request.json --target-mib 64 > units.jsonl
+tile-ripper units product-request.json > units.jsonl
 head -n 1 units.jsonl | tile-ripper run -
 ```
+
+`units` accepts a plain request or a product request. A product request is
+prepared on its credential-free route (`products::prepare`), which is
+Planetary Computer for HLS and Landsat.
 
 `run` decodes and counts pixels and prints the receipt. It writes nothing;
 writing belongs to the library caller.
@@ -115,9 +147,15 @@ asset larger than the target is split into strips of whole block rows.
 
 ## Limits of this slice
 
-- COG sources only, on the native backend, reached anonymously or from local
-  disk. Planetary Computer signing and Earthdata sessions are not carried, so
-  the HLS benchmark workload cannot run as units yet.
+- COG sources only, on the native backend, reached anonymously, from local
+  disk, or through Planetary Computer signing. Earthdata sessions are not
+  carried; the driver refuses such jobs.
+- Each unit signs its Planetary Computer sources again. Many small units mean
+  many signing requests; the signing service rate-limits, and the retry waits
+  at most 7 seconds in total before the unit fails.
+- Planetary Computer signing in units is tested offline with an injected
+  signer; the end-to-end path is covered by one ignored live test
+  (`planetary_computer_units_match_the_unsplit_job` in `tests/units.rs`).
 - The driver plans the whole job in memory, and the existing catalog caps
   (items, assets, output pixels) still apply to it.
 - Splitting is by horizontal strips only.
@@ -131,8 +169,8 @@ asset larger than the target is split into strips of whole block rows.
 1. Python binding: `units(request)` and `stream(unit)` yielding numpy arrays,
    plus the reference worker that writes chunks to a Zarr array and the
    receipt last.
-2. Signed and authenticated hosts in unit mode, so the Ucayali HLS workload
-   can be measured as 1, 4 and 16 workers.
+2. Earthdata sessions in unit mode, and measuring the Ucayali HLS workload
+   on Planetary Computer as 1, 4 and 16 workers.
 3. Streaming driver: discovery pages in, units out, with per-unit budgets
    replacing the single-process catalog caps.
 4. Persistent header-page cache keyed by `(locator, etag)` for repeat fetches

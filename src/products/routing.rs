@@ -252,24 +252,35 @@ pub(crate) fn validate_source(
     }
     Ok(())
 }
-pub fn validate_planetary_locator(product: &str, href: &str) -> Result<()> {
+/// Planetary Computer objects the engine may sign: product, exact host and
+/// path prefix. One product's admitted objects are its own rows; a work unit,
+/// which carries no product, may sign an object any row admits.
+const PLANETARY_OBJECTS: [(&str, &str, &str); 5] = [
+    (
+        "landsat-c2-l2-sr",
+        "landsateuwest.blob.core.windows.net",
+        "/landsat-c2/",
+    ),
+    (
+        "landsat-tm-c2-l2-sr",
+        "landsateuwest.blob.core.windows.net",
+        "/landsat-c2/",
+    ),
+    (
+        "landsat-etm-c2-l2-sr",
+        "landsateuwest.blob.core.windows.net",
+        "/landsat-c2/",
+    ),
+    ("hls-l30", "hls2euwest.blob.core.windows.net", "/hls2/L30/"),
+    ("hls-s30", "hls2euwest.blob.core.windows.net", "/hls2/S30/"),
+];
+fn planetary_object(product: Option<&str>, href: &str) -> Result<()> {
     let u = Url::parse(href)?;
-    let allowed = match profile::profile(product)?.id {
-        "landsat-c2-l2-sr" | "landsat-tm-c2-l2-sr" | "landsat-etm-c2-l2-sr" => {
-            u.host_str()
-                .is_some_and(|h| ["landsateuwest.blob.core.windows.net"].contains(&h))
-                && u.path().starts_with("/landsat-c2/")
-        }
-        "hls-l30" => {
-            u.host_str() == Some("hls2euwest.blob.core.windows.net")
-                && u.path().starts_with("/hls2/L30/")
-        }
-        "hls-s30" => {
-            u.host_str() == Some("hls2euwest.blob.core.windows.net")
-                && u.path().starts_with("/hls2/S30/")
-        }
-        _ => false,
-    };
+    let allowed = PLANETARY_OBJECTS.iter().any(|(id, host, prefix)| {
+        product.is_none_or(|product| product == *id)
+            && u.host_str() == Some(host)
+            && u.path().starts_with(prefix)
+    });
     if !allowed
         || u.scheme() != "https"
         || u.port().is_some()
@@ -283,6 +294,15 @@ pub fn validate_planetary_locator(product: &str, href: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+pub fn validate_planetary_locator(product: &str, href: &str) -> Result<()> {
+    planetary_object(Some(profile::profile(product)?.id), href)
+}
+/// Product-independent form for work units: the canonical object must be one
+/// that some product's Planetary Computer route admits.
+#[cfg(feature = "native-cog")]
+pub(crate) fn validate_planetary_object(href: &str) -> Result<()> {
+    planetary_object(None, href)
 }
 /// Validate an untrusted signer response without exposing its bearer query.
 pub fn validate_signature(canonical: &str, signed: &str) -> Result<()> {
@@ -364,6 +384,23 @@ impl PlanetarySignatures {
         fetch: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
         validate_planetary_locator(product, canonical)?;
+        self.sign_admitted(canonical, fetch)
+    }
+    /// Sign a work unit's canonical object, which carries no product id.
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn sign_unit_object(
+        &mut self,
+        canonical: &str,
+        fetch: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        validate_planetary_object(canonical)?;
+        self.sign_admitted(canonical, fetch)
+    }
+    fn sign_admitted(
+        &mut self,
+        canonical: &str,
+        fetch: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
         let mut url = Url::parse(canonical)?;
         let scope = (
             url.host_str()
