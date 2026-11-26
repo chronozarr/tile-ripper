@@ -15,6 +15,9 @@ pub(crate) struct NativeSelectionPolicy {
     hls_pc_southern: BTreeMap<String, HlsPcSouthern>,
     /// Work-unit restriction of each asset's selected window, in native pixels.
     clips: BTreeMap<String, Window>,
+    /// Work-unit grid conventions the driver proved for each asset. Assets
+    /// absent here use the standard selection.
+    unit_selections: BTreeMap<String, crate::spatial::NativeSelection>,
 }
 struct HlsPcSouthern {
     product: String,
@@ -34,9 +37,13 @@ impl NativeSelectionPolicy {
         self.annual_dist_extended_north.is_empty() && self.hls_pc_southern.is_empty()
     }
     #[cfg(feature = "native-cog")]
-    pub(crate) fn clipped(clips: BTreeMap<String, Window>) -> Self {
+    pub(crate) fn for_unit(
+        clips: BTreeMap<String, Window>,
+        unit_selections: BTreeMap<String, crate::spatial::NativeSelection>,
+    ) -> Self {
         Self {
             clips,
+            unit_selections,
             ..Self::default()
         }
     }
@@ -99,6 +106,21 @@ impl NativeSelectionPolicy {
         layout: &Layout,
         sources: Option<&crate::storage::Sources>,
     ) -> Result<crate::spatial::NativeSelection> {
+        if let Some(selection) = self.unit_selections.get(&asset.id) {
+            // The driver ran the product-identity proof; check only that the
+            // carried convention fits this file's declared grid.
+            if let crate::spatial::NativeSelection::ProviderExtendedNorthernUtm { zone } = selection
+            {
+                if !(1..=60).contains(zone) || layout.crs != format!("EPSG:{}", 32600 + zone) {
+                    return Err(format!(
+                        "work unit grid convention extended_northern_utm zone {zone} does not fit asset {} with CRS {}; the source changed or the unit was edited, plan the unit again",
+                        asset.id, layout.crs
+                    )
+                    .into());
+                }
+            }
+            return Ok(*selection);
+        }
         if let Some(entry) = self.hls_pc_southern.get(&asset.id) {
             crate::products::routing::validate_signature(&entry.asset.href, &asset.locator)?;
             let tile = crate::products::hls_pc_southern_tile(
@@ -241,6 +263,10 @@ fn plan_cog_asset(
         };
         let (layout, cached) = resolve(*index)?;
         let selection = selection_policy.selection_for(asset, &layout, sources)?;
+        #[cfg(feature = "native-cog")]
+        if let Some(sources) = sources {
+            sources.native.record_selection(&asset.id, selection);
+        }
         // The legacy chunked GeoTIFF writer is deliberately UInt16-only. Reject
         // unsupported source storage while preparing the concrete sink, before
         // `fetch` creates its destination or starts decoding. `Directory`

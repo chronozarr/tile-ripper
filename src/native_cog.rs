@@ -148,6 +148,9 @@ struct SnapshotState {
     cap: usize,
     entries: Mutex<BTreeMap<String, Arc<range::Snapshot>>>,
     physical: Mutex<BTreeMap<String, PhysicalMetadata>>,
+    /// Native grid selection the planner applied to each asset, read back when
+    /// the plan is split into work units.
+    selections: Mutex<BTreeMap<String, crate::spatial::NativeSelection>>,
     #[cfg(feature = "authenticated-http")]
     sessions: BTreeMap<String, Arc<crate::authenticated_http::AuthenticatedHttp>>,
     #[cfg(feature = "authenticated-http")]
@@ -457,6 +460,17 @@ impl Snapshots {
             summary
         };
         summary
+    }
+    /// The most recent planning pass over an asset decides its selection.
+    pub(crate) fn record_selection(&self, id: &str, selection: crate::spatial::NativeSelection) {
+        self.shared
+            .selections
+            .lock()
+            .unwrap()
+            .insert(id.into(), selection);
+    }
+    pub(crate) fn selection(&self, id: &str) -> Option<crate::spatial::NativeSelection> {
+        self.shared.selections.lock().unwrap().get(id).copied()
     }
     pub(crate) fn describe(&self, id: &str) -> Option<serde_json::Value> {
         self.shared

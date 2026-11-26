@@ -62,18 +62,11 @@ pub struct Prepared {
     runtime_config: std::sync::Arc<crate::runtime_config::RuntimeConfig>,
     inspection: std::sync::Arc<Value>,
     output: Sink,
-    /// A product-private grid convention shaped this plan. Work units replan
-    /// from the public request and cannot reproduce it.
-    #[cfg(feature = "native-cog")]
-    product_grid: bool,
 }
 impl Prepared {
     /// Bound request, plan and source state, for splitting into work units.
     #[cfg(feature = "native-cog")]
     pub(crate) fn bound(&self) -> Result<(&Request, &Plan, &crate::storage::Sources)> {
-        if self.product_grid {
-            return fail("work units do not yet carry product-specific native grid conventions; fetch this product in one process");
-        }
         if self.runtime_config.backend() != Some(crate::cog::Backend::Native) {
             return fail("work units require the native COG backend; set TILE_RIPPER_COG_BACKEND=native or build without the gdal feature");
         }
@@ -1034,8 +1027,6 @@ fn prepare_on_with_native_selection(
         runtime_config,
         inspection: std::sync::Arc::new(inspection),
         output: request.sink.clone(),
-        #[cfg(feature = "native-cog")]
-        product_grid: !selection_policy.is_empty(),
     })
 }
 /// Prepare one work unit on a worker. The unit's identities and metadata pages
@@ -1061,7 +1052,10 @@ pub fn prepare_unit(unit: &crate::units::Unit) -> Result<Prepared> {
         for (asset, size, pages) in unit.metadata_pages(assets)? {
             sources.native.seed(asset, size, pages)?;
         }
-        let policy = crate::planner::NativeSelectionPolicy::clipped(unit.clips());
+        let policy = crate::planner::NativeSelectionPolicy::for_unit(
+            unit.clips(),
+            unit.selections(),
+        );
         let prepared = prepare_on_with_native_selection(
             request,
             &mut LayoutCache::default(),

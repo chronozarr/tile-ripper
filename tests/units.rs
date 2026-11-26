@@ -303,3 +303,16 @@ fn remote_unit_issues_only_conditional_tile_reads_and_fails_when_the_source_chan
     assert_eq!(delivered, 0);
     assert!(store.take().iter().all(|r| r.method == "GET"));
 }
+
+#[test]
+fn signed_locators_are_refused_by_the_driver() {
+    let store = Store::new(std::fs::read(fixture_path()).unwrap());
+    let signed = format!("{}?sig=test-only", store.locator);
+    let prepared = acquisition::prepare(&request(signed), &mut LayoutCache::default()).unwrap();
+    let error = prepared.units(1).err().unwrap().to_string();
+    assert!(
+        error.contains("do not yet support signed or authenticated sources"),
+        "{error}"
+    );
+    assert!(!error.contains("test-only"), "{error}");
+}

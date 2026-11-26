@@ -36,7 +36,8 @@ that any worker can run with no state shared between workers.
   "sources": [
     {"asset_id": "...", "bytes": 104857600,
      "window": {"x": 0, "y": 4096, "width": 1024, "height": 1024},
-     "pages": [{"offset": 0, "data": "<base64 of one 4 KiB header page>"}]}
+     "pages": [{"offset": 0, "data": "<base64 of one 4 KiB header page>"}],
+     "grid_convention": {"kind": "extended_northern_utm", "zone": 18}}
   ],
   "estimate": {"payload_bytes": 5210344, "tiles": 4}
 }
@@ -50,10 +51,20 @@ that any worker can run with no state shared between workers.
 - `sources[].bytes` and `pages` are the driver's observations: object size and
   the raw TIFF header pages the reader parsed. They are bound to the asset's
   locator, ETag and size.
+- `sources[].grid_convention` is present only when the driver's product
+  checks admitted a provider grid convention for that asset. The one kind today
+  is `extended_northern_utm`: a southern MGRS tile stored in its northern UTM
+  zone (EPSG:326xx) with negative northings, as Planetary Computer stores
+  southern HLS and as some annual DIST-ANN tiles are stored. The public
+  request cannot express this, so the unit carries it. The worker does not
+  repeat the product-identity checks; it requires the zone to be 1 to 60 and
+  the file's CRS to be `EPSG:326<zone>`, and fails otherwise. Absent means the
+  standard UTM hemisphere rules apply.
 - `id` is a hash of the body. Identical work has the same id; an edited unit is
   refused.
 - Locators are canonical URLs. A unit with a query string or credentials in a
-  locator is refused.
+  locator is refused, and the driver refuses to split a job whose locators
+  carry them.
 
 The first design sketch shipped a JSON layout. That cannot drive the TIFF
 decoder, and the reader already kept version-bound header pages in memory for
@@ -107,8 +118,6 @@ asset larger than the target is split into strips of whole block rows.
 - COG sources only, on the native backend, reached anonymously or from local
   disk. Planetary Computer signing and Earthdata sessions are not carried, so
   the HLS benchmark workload cannot run as units yet.
-- Product requests that rely on a product-specific grid convention (southern
-  HLS on Planetary Computer, extended-north DIST-ANN) are refused by `units`.
 - The driver plans the whole job in memory, and the existing catalog caps
   (items, assets, output pixels) still apply to it.
 - Splitting is by horizontal strips only.

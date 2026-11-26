@@ -5,8 +5,11 @@
 //! [`crate::acquisition::prepare_unit`], with no state shared between workers.
 //! A unit is an ordinary bound [`Request`], not a saved plan: the worker plans
 //! it again. What the unit adds is the driver's observations (object sizes and
-//! TIFF header pages) so the worker issues only conditional tile reads.
-use crate::{acquisition::Prepared, cog, fail, model::*, ExecutionReport, Result};
+//! TIFF header pages) so the worker issues only conditional tile reads, and any
+//! provider grid convention the driver's product checks admitted.
+use crate::{
+    acquisition::Prepared, cog, fail, model::*, spatial::NativeSelection, ExecutionReport, Result,
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,6 +44,20 @@ pub struct UnitSource {
     /// TIFF header pages observed by the driver, bound to the asset's ETag.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<MetadataPage>,
+    /// Provider grid convention the driver proved for this asset. Absent means
+    /// the standard UTM hemisphere rules apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_convention: Option<GridConvention>,
+}
+/// Product-specific native grid conventions a unit can carry. The driver
+/// admits one only after its product-identity checks pass; the worker checks
+/// only that it fits the file's declared CRS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GridConvention {
+    /// A southern MGRS tile stored in its northern UTM zone (EPSG:326xx) with
+    /// negative northings.
+    ExtendedNorthernUtm { zone: u32 },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +157,16 @@ impl Prepared {
             if asset.format != Format::Cog {
                 return fail("work units currently cover COG sources only");
             }
+            if cog::remote(&asset.locator) {
+                let url = reqwest::Url::parse(&asset.locator)?;
+                if url.query().is_some() || !url.username().is_empty() || url.password().is_some() {
+                    return Err(format!(
+                        "asset {} has a signed or credentialed locator; work units do not yet support signed or authenticated sources, fetch this request in one process",
+                        asset.id
+                    )
+                    .into());
+                }
+            }
             if selected.any(|other| other.window != first.window) {
                 return fail("work units require one native window per asset");
             }
@@ -218,11 +245,25 @@ fn build(
                 .collect(),
             _ => Vec::new(),
         };
+        let grid_convention = match sources.native.selection(&piece.asset.id) {
+            Some(NativeSelection::Standard) => None,
+            Some(NativeSelection::ProviderExtendedNorthernUtm { zone }) => {
+                Some(GridConvention::ExtendedNorthernUtm { zone })
+            }
+            None => {
+                return Err(format!(
+                    "asset {} has no recorded native grid selection; work units require the native COG planner",
+                    piece.asset.id
+                )
+                .into())
+            }
+        };
         unit_sources.push(UnitSource {
             asset_id: piece.asset.id.clone(),
             window: piece.window.clone(),
             bytes,
             pages,
+            grid_convention,
         });
     }
     let mut unit = Unit {
@@ -275,6 +316,15 @@ impl Unit {
             if source.window.width == 0 || source.window.height == 0 {
                 return fail("work unit window is empty");
             }
+            if let Some(GridConvention::ExtendedNorthernUtm { zone }) = source.grid_convention {
+                if !(1..=60).contains(&zone) {
+                    return Err(format!(
+                        "work unit grid convention for asset {} has UTM zone {zone}; zones run 1 to 60, plan the unit again",
+                        asset.id
+                    )
+                    .into());
+                }
+            }
             if cog::remote(&asset.locator) {
                 // Signatures and credentials belong to the worker's environment.
                 let url = reqwest::Url::parse(&asset.locator)
@@ -306,6 +356,20 @@ impl Unit {
         self.sources
             .iter()
             .map(|source| (source.asset_id.clone(), source.window.clone()))
+            .collect()
+    }
+    /// Native selection each asset must use, for assets carrying a convention.
+    pub(crate) fn selections(&self) -> BTreeMap<String, NativeSelection> {
+        self.sources
+            .iter()
+            .filter_map(|source| {
+                let selection = match source.grid_convention? {
+                    GridConvention::ExtendedNorthernUtm { zone } => {
+                        NativeSelection::ProviderExtendedNorthernUtm { zone }
+                    }
+                };
+                Some((source.asset_id.clone(), selection))
+            })
             .collect()
     }
     pub(crate) fn window(&self, asset_id: &str) -> Option<&Window> {
@@ -357,5 +421,187 @@ impl Unit {
             "source_data_bytes": report.source_data_bytes,
             "etags": assets.iter().map(|a| (a.id.clone(), a.etag.clone())).collect::<BTreeMap<_, _>>(),
         })
+    }
+}
+
+/// Grid conventions come from product-private admission, which no public API
+/// can reach, so these tests live in the crate. The driver here is given the
+/// convention through the same per-asset policy the worker uses.
+#[cfg(all(test, not(feature = "gdal")))]
+mod tests {
+    use super::*;
+    use crate::{acquisition, cog::LayoutCache, planner::NativeSelectionPolicy};
+    use std::path::Path;
+
+    const EXTENDED: &str = "extended_north";
+    const SOUTH: &str = "conventional_south";
+
+    fn asset(id: &str) -> Asset {
+        Asset {
+            id: id.into(),
+            locator: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/dist_ann_southern")
+                .join(format!("{id}.tif"))
+                .to_string_lossy()
+                .into(),
+            format: Format::Cog,
+            datetime: None,
+            etag: None,
+        }
+    }
+    /// A southern-hemisphere AOI over two copies of one tile: one stored in
+    /// northern zone 20 with negative northings, one in southern zone 20.
+    fn request() -> Request {
+        let reference: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/data/dist_ann_southern/reference.json"
+        ))
+        .unwrap();
+        // Stretched south and east of the reference box so the selection
+        // crosses a source block row and the split yields several strips.
+        let [xmin, ymin, xmax, ymax]: [f64; 4] =
+            serde_json::from_value(reference["geographic_bbox"].clone()).unwrap();
+        Request {
+            source: Source::Assets {
+                assets: vec![asset(EXTENDED), asset(SOUTH)],
+            },
+            spatial: Spatial::Bounds {
+                crs: "EPSG:4326".into(),
+                bbox: [xmin, ymin - 0.004, xmax + 0.004, ymax],
+            },
+            time: None,
+            variables: vec![Variable::Band { index: 1 }],
+            quality: vec![],
+            grid: Grid::Native,
+            operations: vec![],
+            sink: Sink::Callback,
+            budget: Budget {
+                buffer_bytes: 16 * 1024 * 1024,
+                max_nodes: 4096,
+                chunk_edge: 16,
+            },
+        }
+    }
+    fn driver() -> Prepared {
+        let policy = NativeSelectionPolicy::for_unit(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                EXTENDED.to_string(),
+                NativeSelection::ProviderExtendedNorthernUtm { zone: 20 },
+            )]),
+        );
+        acquisition::prepare_with_native_selection(&request(), &mut LayoutCache::default(), &policy)
+            .unwrap()
+    }
+    /// Delivered pixels keyed by asset and absolute source pixel.
+    fn collect(
+        prepared: &Prepared,
+        pixels: &mut BTreeMap<(String, usize, usize), u8>,
+    ) -> Result<()> {
+        prepared.execute(|chunk| {
+            let values = chunk.pixels.as_u8().ok_or("expected Byte")?;
+            for row in 0..chunk.window.height {
+                for column in 0..chunk.window.width {
+                    let key = (
+                        chunk.asset_id.clone(),
+                        chunk.window.x + column,
+                        chunk.window.y + row,
+                    );
+                    let value = values[row * chunk.window.width + column];
+                    assert!(pixels.insert(key, value).is_none(), "pixel delivered twice");
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn through_json(unit: &Unit) -> Unit {
+        serde_json::from_str(&serde_json::to_string(unit).unwrap()).unwrap()
+    }
+    fn reseal(unit: &mut Unit) {
+        unit.id = unit.body_digest().unwrap();
+    }
+
+    #[test]
+    fn units_carry_the_extended_northern_convention_and_deliver_the_unsplit_pixels() {
+        let prepared = driver();
+        let mut whole = BTreeMap::new();
+        collect(&prepared, &mut whole).unwrap();
+        for id in [EXTENDED, SOUTH] {
+            assert!(
+                whole.keys().any(|(asset, ..)| asset == id),
+                "{id} selected nothing"
+            );
+        }
+
+        let units = prepared.units(1).unwrap();
+        // One byte per unit splits each asset at its 16-pixel block row.
+        let split: Vec<_> = units
+            .iter()
+            .map(|u| (u.sources[0].asset_id.as_str(), u.sources[0].window.y))
+            .collect();
+        assert_eq!(
+            split,
+            [(EXTENDED, 4), (EXTENDED, 16), (SOUTH, 4), (SOUTH, 16)]
+        );
+        for unit in &units {
+            let source = &unit.sources[0];
+            let expected = (source.asset_id == EXTENDED)
+                .then_some(GridConvention::ExtendedNorthernUtm { zone: 20 });
+            assert_eq!(source.grid_convention, expected, "{}", source.asset_id);
+        }
+        let standard = units
+            .iter()
+            .find(|u| u.sources[0].asset_id == SOUTH)
+            .unwrap();
+        let text = serde_json::to_string(standard).unwrap();
+        assert!(!text.contains("grid_convention"), "{text}");
+
+        let mut pieces = BTreeMap::new();
+        for unit in &units {
+            let unit = through_json(unit);
+            collect(&acquisition::prepare_unit(&unit).unwrap(), &mut pieces).unwrap();
+        }
+        assert_eq!(whole, pieces);
+    }
+
+    #[test]
+    fn a_convention_that_does_not_fit_the_file_is_refused() {
+        let units = driver().units(1).unwrap();
+        let unit_for = |id: &str| {
+            units
+                .iter()
+                .find(|unit| unit.sources[0].asset_id == id)
+                .unwrap()
+                .clone()
+        };
+        let mut wrong_zone = unit_for(EXTENDED);
+        wrong_zone.sources[0].grid_convention =
+            Some(GridConvention::ExtendedNorthernUtm { zone: 21 });
+        reseal(&mut wrong_zone);
+        let error = acquisition::prepare_unit(&wrong_zone)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("zone 21 does not fit"), "{error}");
+
+        let mut southern_file = unit_for(SOUTH);
+        southern_file.sources[0].grid_convention =
+            Some(GridConvention::ExtendedNorthernUtm { zone: 20 });
+        reseal(&mut southern_file);
+        let error = acquisition::prepare_unit(&southern_file)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("EPSG:32720"), "{error}");
+        assert!(error.contains("plan the unit again"), "{error}");
+
+        for zone in [0, 61] {
+            let mut out_of_range = unit_for(EXTENDED);
+            out_of_range.sources[0].grid_convention =
+                Some(GridConvention::ExtendedNorthernUtm { zone });
+            reseal(&mut out_of_range);
+            let error = out_of_range.validate().err().unwrap().to_string();
+            assert!(error.contains("zones run 1 to 60"), "{error}");
+        }
     }
 }
