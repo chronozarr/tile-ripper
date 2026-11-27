@@ -6,12 +6,13 @@ use tile_ripper::{
     units, Request, Result,
 };
 
-const HELP: &str = r#"tile-ripper units REQUEST.json [--target-mib N]
+const HELP: &str = r#"tile-ripper units REQUEST.json [--target-mib MIB]
   Prepare the request once and print independent work units, one JSON object
   per line. Each unit pins its sources by ETag and carries their TIFF headers.
   REQUEST.json is a request or a product request; a product request uses its
   credential-free route (Planetary Computer for HLS and Landsat).
-  --target-mib N  compressed payload per unit (default 64)
+  --target-mib MIB  compressed payload per unit, a positive number such as 64 or
+                    0.25 (default 64)
 tile-ripper run UNIT.json
 tile-ripper run -
   Run one work unit (a file, or one unit on stdin) and print its receipt.
@@ -29,11 +30,12 @@ pub fn units(args: &[String]) -> Result<()> {
     let target = match &args[1..] {
         [] => units::DEFAULT_TARGET_BYTES,
         [flag, value] if flag == "--target-mib" => value
-            .parse::<u64>()
+            .parse::<f64>()
             .ok()
-            .filter(|n| *n > 0)
-            .and_then(|n| n.checked_mul(1024 * 1024))
-            .ok_or_else(|| format!("--target-mib {value}: expected a positive integer"))?,
+            .filter(|mib| mib.is_finite() && *mib > 0.0)
+            .map(|mib| (mib * 1024.0 * 1024.0).round() as u64)
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| format!("--target-mib {value}: expected a positive number of MiB"))?,
         _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
     };
     let input: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[0])?)
