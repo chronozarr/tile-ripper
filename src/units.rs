@@ -426,17 +426,17 @@ impl Unit {
     }
     /// The unit's request with each Planetary Computer source signed for
     /// this worker. `fetch` asks the signing service for one canonical URL;
-    /// its answer must keep the exact admitted object or the unit fails. One
-    /// grant is fetched per container and reused within this call only.
-    pub(crate) fn signed_request(
+    /// its answer must keep the exact admitted object or the unit fails.
+    /// Grants are kept in `signatures`, which a worker carries across units.
+    fn signed_request(
         &self,
+        signatures: &mut routing::PlanetarySignatures,
         mut fetch: impl FnMut(&str) -> Result<String>,
     ) -> Result<Request> {
         let mut request = self.request.clone();
         let Source::Assets { assets } = &mut request.source else {
             return fail("work units require bound assets");
         };
-        let mut signatures = routing::PlanetarySignatures::default();
         for asset in assets.iter_mut() {
             let access = self
                 .sources
@@ -534,6 +534,90 @@ impl Unit {
             "etags": assets.iter().map(|a| (a.id.clone(), a.etag.clone())).collect::<BTreeMap<_, _>>(),
         })
     }
+}
+
+/// Asks the signing service for one canonical object URL.
+type Signer = Box<dyn FnMut(&str) -> Result<String> + Send>;
+
+/// Prepares many work units in one process. It keeps Planetary Computer
+/// container grants between units and signs a container again only when its
+/// grant would fail validation within
+/// `routing::UNIT_GRANT_MARGIN_SECONDS` (five minutes) of now. Remote reads
+/// of every unit share the process's anonymous COG connection pool. Units
+/// themselves never carry a signature.
+pub struct Worker {
+    signer: Signer,
+    signatures: routing::PlanetarySignatures,
+}
+impl Default for Worker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Worker {
+    /// A worker that signs through the public Planetary Computer signing
+    /// service. Its HTTP client is built on the first signing request.
+    pub fn new() -> Self {
+        let mut client = None;
+        Self::with_signer(move |href| {
+            if client.is_none() {
+                client = Some(crate::products::client()?);
+            }
+            let Some(client) = &client else {
+                unreachable!("client was just built")
+            };
+            crate::products::planetary_signature(client, href)
+        })
+    }
+    pub(crate) fn with_signer(signer: impl FnMut(&str) -> Result<String> + Send + 'static) -> Self {
+        Self {
+            signer: Box::new(signer),
+            signatures: routing::PlanetarySignatures::default(),
+        }
+    }
+    /// The unit's request with its Planetary Computer sources signed.
+    fn sign(&mut self, unit: &Unit) -> Result<Request> {
+        let signer = &mut self.signer;
+        unit.signed_request(&mut self.signatures, |href| signer(href))
+    }
+    /// Prepare one work unit. The unit's identities and metadata pages replace
+    /// the HEAD and header reads of ordinary preparation; every range request
+    /// still carries `If-Match`, so a changed source fails the unit. Errors
+    /// are scrubbed of URLs and query values.
+    pub fn prepare(&mut self, unit: &Unit) -> Result<Prepared> {
+        let _quiet = crate::diagnostics::QuietNative::enter();
+        unit.validate()?;
+        if cog::backend_from_environment()? != cog::Backend::Native {
+            return fail("work units require the native COG backend; set TILE_RIPPER_COG_BACKEND=native or build without the gdal feature");
+        }
+        let signed = if unit
+            .sources
+            .iter()
+            .any(|source| source.access == Access::PlanetaryComputer)
+        {
+            self.sign(unit)
+                .map_err(|e| crate::acquisition::safe_error(&unit.request, "sign unit", e))?
+        } else {
+            unit.request.clone()
+        };
+        crate::acquisition::prepare_signed_unit(unit, &signed)
+    }
+}
+
+/// The record a unit runner prints for a unit that failed: the unit's id and
+/// job when known, and the error with any URL removed. Errors from
+/// [`Worker::prepare`] and execution are already scrubbed of the unit's
+/// locators and query values.
+pub fn failure(
+    unit: Option<&Unit>,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "unit": unit.map(|unit| &unit.id),
+        "job": unit.map(|unit| &unit.job),
+        "status": "failed",
+        "error": crate::acquisition::scrub_urls(error.to_string()),
+    })
 }
 
 /// Grid conventions come from product-private admission, which no public API
@@ -863,21 +947,49 @@ mod tests {
         unit
     }
 
+    /// A worker whose signer records each href and answers with a container
+    /// grant expiring `seconds` from now.
+    fn recording_worker(seconds: i64) -> (Worker, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let worker = Worker::with_signer(move |href| {
+            log.lock().unwrap().push(href.to_string());
+            Ok(expiring(href, seconds))
+        });
+        (worker, calls)
+    }
+    fn expiring(canonical: &str, seconds: i64) -> String {
+        let expires = (chrono::Utc::now() + chrono::Duration::seconds(seconds))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        format!("{canonical}?sp=rl&sr=c&sig=worker-signature&se={expires}&sv=2024-05-04")
+    }
+    /// A unit with one Planetary Computer source at `locator`.
+    fn planetary_unit(locator: &str) -> Unit {
+        let mut unit = mixed_unit();
+        unit.request.source = Source::Assets {
+            assets: vec![remote("a", locator)],
+        };
+        unit.sources.truncate(1);
+        unit
+    }
+    const PC_OTHER_CONTAINER: &str =
+        "https://landsateuwest.blob.core.windows.net/landsat-c2/level-2/a.tif";
+
     #[test]
     fn workers_sign_planetary_sources_only_and_once_per_container() {
         let unit = mixed_unit();
-        let mut calls = Vec::new();
-        let signed = unit
-            .signed_request(|href| {
-                calls.push(href.to_string());
-                Ok(sas(href, "worker-signature"))
-            })
-            .unwrap();
-        assert_eq!(calls, [PC_A], "one container grant serves both objects");
+        let (mut worker, calls) = recording_worker(3600);
+        let signed = worker.sign(&unit).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [PC_A],
+            "one container grant serves both objects"
+        );
         let Source::Assets { assets } = &signed.source else {
             unreachable!()
         };
-        assert_eq!(assets[0].locator, sas(PC_A, "worker-signature"));
+        assert_eq!(assets[0].locator, expiring(PC_A, 3600));
         assert_eq!(
             reqwest::Url::parse(&assets[1].locator).unwrap().path(),
             reqwest::Url::parse(PC_B).unwrap().path()
@@ -892,6 +1004,56 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_signs_each_container_once_across_units() {
+        let (mut worker, calls) = recording_worker(3600);
+        for _ in 0..3 {
+            for locator in [PC_A, PC_B] {
+                worker.sign(&planetary_unit(locator)).unwrap();
+            }
+        }
+        assert_eq!(*calls.lock().unwrap(), [PC_A], "six units, one container");
+        worker.sign(&planetary_unit(PC_OTHER_CONTAINER)).unwrap();
+        worker.sign(&planetary_unit(PC_A)).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [PC_A, PC_OTHER_CONTAINER],
+            "a second container needs its own grant; the first is still cached"
+        );
+    }
+
+    #[test]
+    fn a_worker_signs_again_when_its_cached_grant_nears_expiry() {
+        let margin = routing::UNIT_GRANT_MARGIN_SECONDS;
+        // Valid now, but inside the renewal margin: reused by no later unit.
+        let (mut worker, calls) = recording_worker(margin - 60);
+        worker.sign(&planetary_unit(PC_A)).unwrap();
+        worker.sign(&planetary_unit(PC_B)).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [PC_A, PC_B]);
+
+        // An expired cached grant is replaced, not reused and not fatal.
+        let (mut worker, calls) = recording_worker(3600);
+        worker.sign(&planetary_unit(PC_A)).unwrap();
+        *worker
+            .signatures
+            .containers_mut()
+            .values_mut()
+            .next()
+            .unwrap() = expiring(PC_A, -60).split_once('?').unwrap().1.to_string();
+        let signed = worker.sign(&planetary_unit(PC_B)).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [PC_A, PC_B]);
+        let Source::Assets { assets } = &signed.source else {
+            unreachable!()
+        };
+        routing::validate_signature(PC_B, &assets[0].locator).unwrap();
+
+        // Comfortably outside the margin: reused.
+        let (mut worker, calls) = recording_worker(margin + 600);
+        worker.sign(&planetary_unit(PC_A)).unwrap();
+        worker.sign(&planetary_unit(PC_B)).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [PC_A]);
+    }
+
+    #[test]
     fn a_signer_that_moves_the_object_is_refused_without_echoing_it() {
         let unit = mixed_unit();
         for moved in [
@@ -899,7 +1061,8 @@ mod tests {
             sas(&PC_A.replace("B04", "B05"), "LEAKED-SIGNATURE"),
             sas(PC_A, "LEAKED-SIGNATURE").replace("sp=rl", "sp=rlw"),
         ] {
-            let error = unit.signed_request(|_| Ok(moved.clone())).err().unwrap();
+            let mut worker = Worker::with_signer(move |_| Ok(moved.clone()));
+            let error = worker.sign(&unit).err().unwrap();
             let error = acquisition::safe_error(&unit.request, "sign unit", error).to_string();
             assert!(error.contains("could not be signed"), "{error}");
             assert!(!error.contains("LEAKED-SIGNATURE"), "{error}");
@@ -910,11 +1073,12 @@ mod tests {
             unreachable!()
         };
         assets[0].locator = "https://example.com/hls2/S30/a.tif".into();
-        let error = unadmitted
-            .signed_request(|_| panic!("an unadmitted object must not reach the signer"))
-            .err()
-            .unwrap()
-            .to_string();
+        let error =
+            Worker::with_signer(|_| panic!("an unadmitted object must not reach the signer"))
+                .sign(&unadmitted)
+                .err()
+                .unwrap()
+                .to_string();
         assert!(error.contains("signing policy"), "{error}");
     }
 }

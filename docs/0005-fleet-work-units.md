@@ -96,16 +96,43 @@ before execution and after it, and reads the TIFF header. A unit worker:
   delivering chunks.
 
 For `planetary_computer` sources the worker first signs each canonical URL
-with the public signing service (one unauthenticated GET per container per
-unit; a container grant is reused for other objects in that container within
-the unit). The signed URL must keep the canonical scheme, host, port and path
-and carry a read-only grant that has not expired, or the unit fails. Identity
-pinning, header pages, planning and the window check all use the signed
-request, because the reader binds them to the locator it reads. Error messages
-are scrubbed of URLs and query values.
+with the public signing service (one unauthenticated GET). The signed URL must
+keep the canonical scheme, host, port and path and carry a read-only grant
+that has not expired, or the unit fails. Identity pinning, header pages,
+planning and the window check all use the signed request, because the reader
+binds them to the locator it reads. Error messages are scrubbed of URLs and
+query values.
+
+## Workers
+
+`units::Worker` is created once per process and prepares many units. It owns
+the signing client and a signature cache that persists across units:
+
+- A container grant (`sr=c`) serves every object in that host/container; a
+  blob grant (`sr=b`) serves only its own object. So N units over one
+  container cost one signing request per worker, not one per unit.
+- A cached grant is reused only while it passes the same checks as a fresh
+  one (read-only, canonical scheme/host/port/path, start time not in the future)
+  and stays valid for at least five minutes more
+  (`routing::UNIT_GRANT_MARGIN_SECONDS`). Otherwise the worker discards it and
+  signs the object again.
+- Grants live only in the worker's memory. Units never carry one.
+
+`acquisition::prepare_unit(&unit)` is a one-shot worker: it signs for that
+unit alone.
+
+Remote tile reads of every unit share one process-wide anonymous connection
+pool (`http_transport::cog_client`, a `OnceLock` client used by the native COG
+reader), so a long-lived worker reuses connections across units. Ordinary
+product preparation keeps its existing rule: a cached grant that fails
+validation fails the preparation instead of being renewed.
 
 Signing, in units and in ordinary preparation, retries a transport failure,
-HTTP 429 or 5xx up to four attempts in total, waiting 1, 2 and 4 seconds.
+HTTP 429 or 5xx up to six attempts in total. The base waits are 1, 2, 4, 8 and
+16 seconds; each call stretches every wait by one factor in [1, 2) drawn from
+the process id and the clock, so a full schedule waits 31 to 62 seconds and
+processes throttled together do not retry in lockstep. A 429 or 503 with a
+seconds-form `Retry-After` waits that long instead, capped at 60 seconds.
 Other HTTP errors and invalid answers fail at once.
 
 Measured on the loopback test fixture (one 2 KiB COG, one coalesced tile
@@ -122,17 +149,20 @@ Rust:
 let prepared = acquisition::prepare(&request, &mut cache)?;   // driver
 let units = prepared.units(units::DEFAULT_TARGET_BYTES)?;
 // ... ship each unit as JSON ...
-let worker = acquisition::prepare_unit(&unit)?;               // worker
-let report = worker.execute(|chunk| consume(chunk))?;
-let receipt = unit.receipt(&report);
+let mut worker = units::Worker::new();                        // worker, once
+for unit in incoming {
+    let report = worker.prepare(&unit)?.execute(|chunk| consume(chunk))?;
+    let receipt = unit.receipt(&report);
+}
 ```
 
 CLI:
 
 ```sh
-tile-ripper units request.json --target-mib 64 > units.jsonl
+tile-ripper units request.json --target-mib 0.5 > units.jsonl  # MiB, fractions allowed
 tile-ripper units product-request.json > units.jsonl
-head -n 1 units.jsonl | tile-ripper run -
+tile-ripper run unit.json                                      # one unit
+tile-ripper run - < units.jsonl                                # many units
 ```
 
 `units` accepts a plain request or a product request. A product request is
@@ -140,7 +170,23 @@ prepared on its credential-free route (`products::prepare`), which is
 Planetary Computer for HLS and Landsat.
 
 `run` decodes and counts pixels and prints the receipt. It writes nothing;
-writing belongs to the library caller.
+writing belongs to the library caller. `run FILE` runs the one unit in FILE and
+exits non-zero if it fails. `run -` reads units as JSON lines from stdin until
+EOF and runs them in order with one worker. For each unit it prints one JSON
+line as the unit finishes: the receipt, or
+`{"unit", "job", "status": "failed", "error", "line"}` with the error scrubbed
+of URLs. A line that is not a unit is reported the same way with `unit` and
+`job` null; blank lines are skipped. Later units still run after a failure,
+and the exit status is non-zero if any unit failed.
+
+`TILE_RIPPER_HTTP_TRACE=PATH` appends one start and one end event per HTTP
+request. Tile and identity requests have `"client": "native"`. Each signing
+attempt has `"client": "signing"` with the object's host, container and file
+name, the status and the time; it never records the signing request's query
+or the returned grant. Planetary Computer STAC searches have
+`"client": "catalog"` with the catalog host and collection only.
+`bench/units_scaling.py` counts signing requests from these events and runs
+units either as one process per unit or as N long-lived `run -` workers.
 
 Packing: units fill to the target compressed payload and never mix hosts. An
 asset larger than the target is split into strips of whole block rows.
@@ -150,19 +196,27 @@ asset larger than the target is split into strips of whole block rows.
 - COG sources only, on the native backend, reached anonymously, from local
   disk, or through Planetary Computer signing. Earthdata sessions are not
   carried; the driver refuses such jobs.
-- Each unit signs its Planetary Computer sources again. Many small units mean
-  many signing requests; the signing service rate-limits, and the retry waits
-  at most 7 seconds in total before the unit fails.
-- Planetary Computer signing in units is tested offline with an injected
-  signer; the end-to-end path is covered by one ignored live test
-  (`planetary_computer_units_match_the_unsplit_job` in `tests/units.rs`).
+- Signing requests scale with workers × containers, not with units, only
+  when one worker runs many units (`run -` or one `units::Worker`).
+  `run FILE` and `acquisition::prepare_unit` still sign once per container per
+  unit. The signing service rate-limits; a unit fails after its sixth refused
+  attempt.
+- Workers do not coordinate: each process signs on its own, and the spread in
+  the backoff is the only thing separating processes throttled together.
+- Planetary Computer signing in units, the cache and the retry policy are
+  tested offline with an injected signer and scripted outcomes; the
+  end-to-end path is covered by one ignored live test
+  (`planetary_computer_units_match_the_unsplit_job` in `tests/units.rs`). The
+  effect of the cache on the rate-limit failures has not been measured.
 - The driver plans the whole job in memory, and the existing catalog caps
   (items, assets, output pixels) still apply to it.
 - Splitting is by horizontal strips only.
 - Tests cover local files and a loopback HTTP store. `If-Match` on range
   requests against real hosts is unverified.
-- One behaviour change outside units: inspecting a second band of an asset now
-  reuses the header pages read for the first.
+- Behaviour changes outside units: inspecting a second band of an asset now
+  reuses the header pages read for the first; signing in ordinary product
+  preparation uses the longer retry schedule above; trace end events carry the
+  request's client, and signing and catalog end events report `bytes` as null.
 
 ## Next
 

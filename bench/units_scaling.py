@@ -4,18 +4,20 @@ Runs the Ucayali HLS 30-day job (8 dates x B03/B04/B8A/Fmask = 32 assets, pinned
 observations from the earlier river benchmark) on Planetary Computer:
 
   A. unsplit: one process, `tile-ripper stream product.json`
-  B. units:   `tile-ripper units product.json --target-mib T` (driver), then one
-              `tile-ripper run unit-N.json` process per unit, N at a time.
+  B. units:   `tile-ripper units product.json --target-mib T` (driver), then
+              either one `tile-ripper run unit-N.json` process per unit, N at a
+              time (mode "process"), or N long-lived `tile-ripper run -`
+              workers, each fed its round-robin share of the units on stdin
+              (mode "stream", config names ending in -stream).
 
-Every process is a fresh process with its own HTTP trace file. Peak RSS and CPU
-times come from wait4 rusage. Trials are interleaved across configurations.
+Every process has its own HTTP trace file. Peak RSS and CPU times come from
+wait4 rusage. Trials are interleaved across configurations.
 
-What the HTTP trace (TILE_RIPPER_HTTP_TRACE) does and does not cover is stated
-in `TRACE_COVERAGE` and written into the results file. Planetary Computer
-signing requests and STAC catalog requests are NOT traced; this script reports
-signing counts as DERIVED bounds from the unit files, and catalog requests as 0
-because the request pins its observations (explicit observations skip
-discovery).
+What the HTTP trace (TILE_RIPPER_HTTP_TRACE) covers is stated in
+`TRACE_COVERAGE` and written into the results file. Planetary Computer signing
+requests and STAC catalog searches are traced (client "signing" / "catalog",
+host and container or collection only) and counted from the trace. Catalog
+searches are 0 here because the request pins its observations.
 
 Standard library only.
 
@@ -49,8 +51,10 @@ TRACE_COVERAGE = {
     "identity_head_conditional": "traced (src/cog_range.rs via Transport::send)",
     "header_get": "traced (range GET from offset 0 via Transport::send)",
     "tile_get": "traced (range GET from offset > 0 via Transport::send)",
-    "planetary_computer_signing": "NOT traced (src/products.rs planetary_signature)",
-    "stac_catalog": "NOT traced (src/products.rs discovery); 0 by construction here",
+    "planetary_computer_signing": "traced, one event per attempt "
+    "(src/products.rs planetary_signature, client signing)",
+    "stac_catalog": "traced (src/products.rs discover_planetary, client catalog); "
+    "0 by construction here",
 }
 
 
@@ -59,6 +63,7 @@ class Config:
     name: str
     target_mib: float | None  # None: unsplit
     workers: int
+    mode: str = "process"  # "process": one process per unit; "stream": run -
 
 
 def build_configs() -> dict[str, Config]:
@@ -71,6 +76,9 @@ def build_configs() -> dict[str, Config]:
         for workers in (1, 4, 16):
             name = f"units-{label}-w{workers}"
             configs[name] = Config(name, target, workers)
+            configs[f"{name}-stream"] = Config(
+                f"{name}-stream", target, workers, "stream"
+            )
     return configs
 
 
@@ -80,9 +88,10 @@ DEFAULT_CONFIGS = [
     "units-g1-w1",
     "units-g4-w4",
     "units-g20-w4",
-    "units-g35-w1",
     "units-g35-w4",
+    "units-g35-w4-stream",
     "units-g35-w16",
+    "units-g35-w16-stream",
 ]
 
 
@@ -104,6 +113,7 @@ class Proc:
     trace: Path
     stdout: Path
     stderr: Path
+    stdin: Path | None = None
     popen: subprocess.Popen | None = None
     start_unix: float = 0.0
     start_mono: float = 0.0
@@ -118,12 +128,15 @@ class Proc:
 def start(proc: Proc, env: dict[str, str]) -> None:
     env = {**env, "TILE_RIPPER_HTTP_TRACE": str(proc.trace)}
     out, err = proc.stdout.open("wb"), proc.stderr.open("wb")
+    stdin = proc.stdin.open("rb") if proc.stdin else subprocess.DEVNULL
     proc.start_unix, proc.start_mono = time.time(), time.perf_counter()
     proc.popen = subprocess.Popen(
-        proc.command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, env=env
+        proc.command, stdout=out, stderr=err, stdin=stdin, env=env
     )
     out.close()
     err.close()
+    if proc.stdin:
+        stdin.close()
 
 
 def reap(proc: Proc) -> bool:
@@ -181,6 +194,7 @@ def summarize_trace(path: Path, start_unix: float) -> dict:
     """Classify traced requests. A missing trace file means zero requests."""
     kinds: collections.Counter[str] = collections.Counter()
     statuses: collections.Counter[str] = collections.Counter()
+    signing_statuses: collections.Counter[str] = collections.Counter()
     starts: dict[int, dict] = {}
     ended: set[int] = set()
     bytes_received = 0
@@ -195,12 +209,17 @@ def summarize_trace(path: Path, start_unix: float) -> dict:
             if event["event"] == "start":
                 starts[event["id"]] = event
                 kinds[classify(event)] += 1
-                if event["method"] == "GET":
+                if (
+                    event.get("client", "native") == "native"
+                    and event["method"] == "GET"
+                ):
                     seen[(event["source"], event["range"])] += 1
             else:
                 ended.add(event["id"])
-                bytes_received += event["bytes"]
+                bytes_received += event["bytes"] or 0
                 statuses[str(event["status"])] += 1
+                if event.get("client") == "signing":
+                    signing_statuses[str(event["status"])] += 1
     non_2xx = sum(n for s, n in statuses.items() if not s.startswith("2"))
     return {
         "requests": sum(kinds.values()),
@@ -209,6 +228,9 @@ def summarize_trace(path: Path, start_unix: float) -> dict:
         "status_counts": dict(statuses),
         "non_2xx": non_2xx,
         "status_429": statuses.get("429", 0),
+        "signing_requests": kinds.get("signing", 0),
+        "signing_status_counts": dict(signing_statuses),
+        "signing_429": signing_statuses.get("429", 0),
         "unfinished": len(set(starts) - ended),
         "repeated_gets": sum(n - 1 for n in seen.values() if n > 1),
         "start_to_first_request_s": None if first is None else first - start_unix,
@@ -217,6 +239,11 @@ def summarize_trace(path: Path, start_unix: float) -> dict:
 
 
 def classify(event: dict) -> str:
+    client = event.get("client", "native")
+    if client == "signing":
+        return "signing"
+    if client == "catalog":
+        return "stac_catalog"
     if event["method"] == "HEAD":
         if event["conditional"]:
             return "identity_head_conditional"
@@ -232,12 +259,21 @@ def classify(event: dict) -> str:
 def merge_http(records: list[dict]) -> dict:
     kinds: collections.Counter[str] = collections.Counter()
     statuses: collections.Counter[str] = collections.Counter()
-    total = {"requests": 0, "bytes_received": 0, "non_2xx": 0, "status_429": 0}
+    signing_statuses: collections.Counter[str] = collections.Counter()
+    total = {
+        "requests": 0,
+        "bytes_received": 0,
+        "non_2xx": 0,
+        "status_429": 0,
+        "signing_requests": 0,
+        "signing_429": 0,
+    }
     unfinished = repeated = 0
     for record in records:
         http = record["http"]
         kinds.update(http["kinds"])
         statuses.update(http["status_counts"])
+        signing_statuses.update(http["signing_status_counts"])
         for key in total:
             total[key] += http[key]
         unfinished += http["unfinished"]
@@ -246,34 +282,9 @@ def merge_http(records: list[dict]) -> dict:
         **total,
         "kinds": dict(kinds),
         "status_counts": dict(statuses),
+        "signing_status_counts": dict(signing_statuses),
         "unfinished": unfinished,
         "repeated_gets": repeated,
-    }
-
-
-# ------------------------------------------------------------------ signing
-
-
-def derived_signing(units: list[dict] | None, assets: int) -> dict:
-    """DERIVED, not observed. Signing is untraced.
-
-    Lower bound: the signer returned a container grant, reused for every object
-    in one host/container within a preparation (one request per driver, one per
-    unit). Upper bound: a blob grant per object (one per distinct asset in the
-    driver, one per distinct asset in each unit). Retries are not counted.
-    """
-    if units is None:
-        return {"min": 1, "max": assets}
-    driver_max = assets
-    per_unit_min = len(units)
-    per_unit_max = sum(len({s["asset_id"] for s in u["sources"]}) for u in units)
-    return {
-        "driver_min": 1,
-        "driver_max": driver_max,
-        "workers_min": per_unit_min,
-        "workers_max": per_unit_max,
-        "min": 1 + per_unit_min,
-        "max": driver_max + per_unit_max,
     }
 
 
@@ -363,7 +374,6 @@ def run_units(
     request: Path,
     config: Config,
     run_dir: Path,
-    assets: int,
     env: dict,
 ) -> dict:
     assert config.target_mib is not None
@@ -394,36 +404,16 @@ def run_units(
     if not units:
         result["failed_stage"] = "driver produced no units"
         return result
-    procs = []
-    for index, unit in enumerate(units):
-        unit_path = run_dir / f"unit-{index:03d}.json"
-        unit_path.write_text(json.dumps(unit))
-        procs.append(
-            Proc(
-                f"run-{index:03d}",
-                [str(binary), "run", str(unit_path)],
-                run_dir / f"worker-{index:03d}.trace",
-                run_dir / f"worker-{index:03d}.stdout",
-                run_dir / f"worker-{index:03d}.stderr",
-            )
-        )
     began = time.perf_counter()
-    run_pool(procs, config.workers, env)
+    if config.mode == "stream":
+        records, receipts, failed = run_stream_workers(
+            binary, units, config, run_dir, env
+        )
+    else:
+        records, receipts, failed = run_unit_processes(
+            binary, units, config, run_dir, env
+        )
     workers_wall = time.perf_counter() - began
-    records = [proc_record(p) for p in procs]
-    receipts, failed = [], []
-    for proc, record in zip(procs, records):
-        receipt = last_json_line(proc.stdout)
-        if record["exit_code"] == 0 and receipt and receipt.get("status") == "complete":
-            receipts.append(receipt)
-        else:
-            failed.append(
-                {
-                    "label": record["label"],
-                    "exit_code": record["exit_code"],
-                    "stderr_tail": record["stderr_tail"],
-                }
-            )
     result.update(
         ok=not failed,
         failed_stage=None if not failed else "workers",
@@ -443,9 +433,104 @@ def run_units(
         engine_source_data_requests=sum(r["source_data_requests"] for r in receipts),
         engine_source_data_bytes=sum(r["source_data_bytes"] for r in receipts),
         failed_units=failed,
-        derived_signing=derived_signing(units, assets),
     )
     return result
+
+
+def run_unit_processes(
+    binary: Path, units: list[dict], config: Config, run_dir: Path, env: dict
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """One `run unit-N.json` process per unit, `config.workers` at a time."""
+    procs = []
+    for index, unit in enumerate(units):
+        unit_path = run_dir / f"unit-{index:03d}.json"
+        unit_path.write_text(json.dumps(unit))
+        procs.append(
+            Proc(
+                f"run-{index:03d}",
+                [str(binary), "run", str(unit_path)],
+                run_dir / f"worker-{index:03d}.trace",
+                run_dir / f"worker-{index:03d}.stdout",
+                run_dir / f"worker-{index:03d}.stderr",
+            )
+        )
+    run_pool(procs, config.workers, env)
+    records, receipts, failed = [], [], []
+    for proc in procs:
+        record = proc_record(proc)
+        records.append(record)
+        receipt = last_json_line(proc.stdout)
+        if record["exit_code"] == 0 and receipt and receipt.get("status") == "complete":
+            receipts.append(receipt)
+        else:
+            failed.append(
+                {
+                    "label": record["label"],
+                    "exit_code": record["exit_code"],
+                    "stderr_tail": record["stderr_tail"],
+                }
+            )
+    return records, receipts, failed
+
+
+def run_stream_workers(
+    binary: Path, units: list[dict], config: Config, run_dir: Path, env: dict
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """`config.workers` long-lived `run -` processes, each fed its round-robin
+    share of the units on stdin. Each prints one JSON line per unit."""
+    shares = [units[k :: config.workers] for k in range(config.workers)]
+    procs = []
+    for k, share in enumerate(shares):
+        if not share:
+            continue
+        feed = run_dir / f"share-{k:02d}.jsonl"
+        feed.write_text("".join(json.dumps(unit) + "\n" for unit in share))
+        procs.append(
+            Proc(
+                f"worker-{k:02d}",
+                [str(binary), "run", "-"],
+                run_dir / f"worker-{k:02d}.trace",
+                run_dir / f"worker-{k:02d}.stdout",
+                run_dir / f"worker-{k:02d}.stderr",
+                stdin=feed,
+            )
+        )
+    run_pool(procs, len(procs), env)
+    records, receipts, failed = [], [], []
+    for proc, share in zip(procs, (s for s in shares if s)):
+        record = proc_record(proc)
+        lines = parse_stream_output(proc.stdout)
+        records.append(record)
+        for index, unit in enumerate(share):
+            line = lines[index] if index < len(lines) else None
+            if line is not None and line.get("status") == "complete":
+                receipts.append(line)
+                continue
+            failed.append(
+                {
+                    "label": record["label"],
+                    "unit": unit["id"],
+                    "exit_code": record["exit_code"],
+                    "error": scrub(line["error"])
+                    if line and "error" in line
+                    else "no output line (worker exited early)",
+                }
+            )
+    return records, receipts, failed
+
+
+def parse_stream_output(path: Path) -> list[dict | None]:
+    """One record per stdout line of `run -`, in input order; None for a line
+    that is not JSON."""
+    out: list[dict | None] = []
+    for line in path.read_text(errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            out.append(None)
+    return out
 
 
 def finish_run(result: dict, assets: int) -> dict:
@@ -470,9 +555,7 @@ def execute(
     if config.target_mib is None:
         result = run_unsplit(binary, request, run_dir, env)
     else:
-        result = run_units(binary, request, config, run_dir, assets, env)
-    if config.target_mib is None:
-        result["derived_signing"] = derived_signing(None, assets)
+        result = run_units(binary, request, config, run_dir, env)
     return finish_run(result, assets)
 
 
@@ -564,10 +647,11 @@ def summarize(results: dict[str, list[dict]], reference: dict | None) -> list[di
         row["cpu_s"] = {"median": med([r["cpu_s"] for r in good])}
         row["non_2xx"] = [r["http"]["non_2xx"] for r in runs]
         row["status_429"] = [r["http"]["status_429"] for r in runs]
+        row["signing_requests"] = [r["http"]["signing_requests"] for r in runs]
+        row["signing_429"] = [r["http"]["signing_429"] for r in runs]
         row["repeated_gets"] = [r["http"]["repeated_gets"] for r in runs]
         row["failed_units"] = [len(r["failed_units"]) for r in runs]
         row["planning_retries"] = [r["earlier_failed_attempts"] for r in runs]
-        row["derived_signing"] = good[0]["derived_signing"] if good else None
         if reference is not None and good:
             row["matches_unsplit_totals"] = [
                 (r["chunks"], r["decoded_bytes"])
@@ -582,7 +666,7 @@ def table(rows: list[dict]) -> str:
     head = (
         "config | units | driver s | workers s | total s | requests | head u/c | "
         "hdr GET | tile GET | MiB recv | rss max MiB | rss sum MiB (ub) | "
-        "non-2xx | failed units | match"
+        "signing (429) | non-2xx | failed units | match"
     )
     lines = [head, "-" * len(head)]
 
@@ -611,6 +695,10 @@ def table(rows: list[dict]) -> str:
                         / MIB,
                         0,
                     ),
+                    "/".join(
+                        f"{n} ({m})"
+                        for n, m in zip(r["signing_requests"], r["signing_429"])
+                    ),
                     "/".join(str(n) for n in r["non_2xx"]),
                     "/".join(str(n) for n in r["failed_units"]),
                     str(r.get("matches_unsplit_totals", "-")),
@@ -624,7 +712,7 @@ def per_run_table(results: dict[str, list[dict]]) -> str:
     """Every run, failed ones included. Medians in `table` use successes only."""
     head = (
         "config | trial | ok | units | driver s | workers s | total s | requests | "
-        "tile GET | MiB recv | failed units (signing 429) | retries | "
+        "tile GET | signing | MiB recv | failed units (signing 429) | retries | "
         "worker wall s median | start->first request s median (workers)"
     )
     lines = [head, "-" * len(head)]
@@ -639,7 +727,8 @@ def per_run_table(results: dict[str, list[dict]]) -> str:
                 if p["http"]["start_to_first_request_s"] is not None
             ]
             signing_429 = sum(
-                "status 429" in u["stderr_tail"] for u in r["failed_units"]
+                "status 429" in (u.get("stderr_tail") or u.get("error") or "")
+                for u in r["failed_units"]
             )
             lines.append(
                 " | ".join(
@@ -653,6 +742,7 @@ def per_run_table(results: dict[str, list[dict]]) -> str:
                         f"{r['total_wall_s']:.1f}",
                         str(r["http"]["requests"]),
                         str(r["http"]["kinds"].get("tile_get", 0)),
+                        str(r["http"]["signing_requests"]),
                         f"{r['http']['bytes_received'] / MIB:.2f}",
                         f"{len(r['failed_units'])} ({signing_429})",
                         str(r["earlier_failed_attempts"]),
@@ -749,7 +839,7 @@ def main() -> None:
         "python": sys.version.split()[0],
         "rss_unit": "bytes (macOS ru_maxrss); Linux KiB converted to bytes",
         "trace_coverage": TRACE_COVERAGE,
-        "catalog_requests": "0 by construction: request pins observations",
+        "catalog_requests": "traced; 0 expected: the request pins observations",
         "planned_executions": planned,
         "configs": {n: CONFIGS[n].__dict__ for n in names},
         "trials": args.trials,

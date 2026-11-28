@@ -375,12 +375,16 @@ fn discover_planetary(r: &ProductRequest) -> Result<Vec<Observation>> {
         url.query_pairs_mut()
             .append_pair("query", &json!({"platform":{"in":platforms}}).to_string());
     }
-    let v = read_json(
-        client()?
-            .get(url)
-            .send()
-            .map_err(|_| "STAC product discovery transport failed")?,
-    )?;
+    let mut trace = crate::http_transport::Trace::catalog(&url, collection);
+    let response = client()?
+        .get(url)
+        .send()
+        .map_err(|_| "STAC product discovery transport failed")?;
+    if let Some(trace) = trace.as_mut() {
+        trace.received(response.status().as_u16());
+    }
+    let v = read_json(response)?;
+    drop(trace);
     let items = v["features"].as_array().ok_or("STAC missing features")?;
     if items.len() > r.max_observations
         || v["links"]
@@ -1315,60 +1319,133 @@ pub(crate) fn hls_pc_extended_northern_grid(
 /// failures from final ones.
 enum SigningFailure {
     Transport,
-    Status(u16),
+    Status {
+        status: u16,
+        /// Seconds-form `Retry-After` sent with the status, if any.
+        retry_after: Option<Duration>,
+    },
     Invalid(Box<dyn std::error::Error + Send + Sync>),
 }
-/// Waits between the four signing attempts.
-const SIGNING_BACKOFF_SECONDS: [u64; 3] = [1, 2, 4];
+/// Base waits between the six signing attempts. Each wait is stretched by a
+/// per-call factor in [1, 2), so a full schedule waits 31 to 62 seconds.
+const SIGNING_BACKOFF_SECONDS: [u64; 5] = [1, 2, 4, 8, 16];
+/// Longest wait taken from a `Retry-After` header.
+const SIGNING_RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
+/// The waits for one signing call. `seed` spreads processes that were
+/// throttled together, so they do not retry in lockstep.
+fn signing_waits(seed: u64) -> Vec<Duration> {
+    // xorshift64*; any nonzero state works.
+    let mut state = seed | 1;
+    SIGNING_BACKOFF_SECONDS
+        .iter()
+        .map(|base| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let unit =
+                (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+            Duration::from_secs_f64(*base as f64 * (1.0 + unit))
+        })
+        .collect()
+}
+/// Seed for `signing_waits`: this process and the current time.
+fn signing_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    nanos ^ (u64::from(std::process::id()) << 32)
+}
 /// Run `attempt` until it succeeds, retrying transport failures, HTTP 429 and
-/// 5xx after the backoff waits. Other failures end the retry at once.
+/// 5xx once per entry of `waits`. A 429 or 503 carrying `Retry-After` waits
+/// that long instead, capped at `SIGNING_RETRY_AFTER_CAP`. Other failures end
+/// the retry at once.
 fn retry_signing<T>(
     mut attempt: impl FnMut() -> std::result::Result<T, SigningFailure>,
+    waits: &[Duration],
     mut sleep: impl FnMut(Duration),
 ) -> Result<T> {
-    let mut waits = SIGNING_BACKOFF_SECONDS.iter();
+    let mut remaining = waits.iter();
+    let mut attempts = 0;
     loop {
+        attempts += 1;
         let failure = match attempt() {
             Ok(value) => return Ok(value),
             Err(failure) => failure,
         };
-        let transient = match &failure {
-            SigningFailure::Transport => true,
-            SigningFailure::Status(status) => *status == 429 || *status >= 500,
-            SigningFailure::Invalid(_) => false,
+        let (transient, requested) = match &failure {
+            SigningFailure::Transport => (true, None),
+            SigningFailure::Status {
+                status,
+                retry_after,
+            } => (
+                *status == 429 || *status >= 500,
+                retry_after.filter(|_| matches!(status, 429 | 503)),
+            ),
+            SigningFailure::Invalid(_) => (false, None),
         };
-        match waits.next() {
-            Some(seconds) if transient => sleep(Duration::from_secs(*seconds)),
+        match remaining.next() {
+            Some(wait) if transient => {
+                sleep(requested.map_or(*wait, |r| r.min(SIGNING_RETRY_AFTER_CAP)))
+            }
             _ => {
+                let tries = if transient {
+                    format!(" after {attempts} attempts")
+                } else {
+                    String::new()
+                };
                 return Err(match failure {
-                    SigningFailure::Transport => "signing transport failed".into(),
-                    SigningFailure::Status(status) => {
-                        format!("product catalog/signing HTTP status {status}").into()
+                    SigningFailure::Transport => {
+                        format!("signing transport failed{tries}; check the network and run again")
+                            .into()
                     }
+                    SigningFailure::Status { status, .. } => format!(
+                        "product catalog/signing HTTP status {status}{tries}{}",
+                        if status == 429 {
+                            "; the signing service is rate-limiting, run again later or with fewer workers"
+                        } else {
+                            ""
+                        }
+                    )
+                    .into(),
                     SigningFailure::Invalid(error) => error,
-                })
+                });
             }
         }
     }
 }
 /// Ask the public Planetary Computer signer for one canonical object. The
-/// result is untrusted until `PlanetarySignatures` validates it.
+/// result is untrusted until `PlanetarySignatures` validates it. Each attempt
+/// is traced by the object's host, container and file name only.
 pub(crate) fn planetary_signature(c: &Client, href: &str) -> Result<String> {
     let mut signer = Url::parse("https://planetarycomputer.microsoft.com/api/sas/v1/sign")?;
     signer.query_pairs_mut().append_pair("href", href);
     retry_signing(
         || {
+            let mut trace = crate::http_transport::Trace::signing(href);
             let response = c
                 .get(signer.clone())
                 .send()
                 .map_err(|_| SigningFailure::Transport)?;
+            if let Some(trace) = trace.as_mut() {
+                trace.received(response.status().as_u16());
+            }
             if !response.status().is_success() {
-                return Err(SigningFailure::Status(response.status().as_u16()));
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                return Err(SigningFailure::Status {
+                    status: response.status().as_u16(),
+                    retry_after,
+                });
             }
             let v = read_json(response).map_err(SigningFailure::Invalid)?;
             let signed = text(&v, "href").map_err(SigningFailure::Invalid)?;
             Ok(signed.to_owned())
         },
+        &signing_waits(signing_seed()),
         std::thread::sleep,
     )
 }
@@ -2153,19 +2230,28 @@ mod wave2_identity_tests {
 mod signing_retry_tests {
     use super::*;
 
-    /// Run the retry policy over scripted attempt outcomes, recording the
-    /// number of attempts and the requested sleeps.
+    const WAITS: [u64; 5] = [1, 2, 4, 8, 16];
+    fn status(status: u16) -> SigningFailure {
+        SigningFailure::Status {
+            status,
+            retry_after: None,
+        }
+    }
+    /// Run the retry policy over scripted attempt outcomes with fixed waits,
+    /// recording the number of attempts and the requested sleeps.
     fn script(
         outcomes: Vec<std::result::Result<&'static str, SigningFailure>>,
     ) -> (Result<&'static str>, usize, Vec<u64>) {
         let mut outcomes = outcomes.into_iter();
         let mut attempts = 0;
         let mut sleeps = Vec::new();
+        let waits = WAITS.map(Duration::from_secs);
         let result = retry_signing(
             || {
                 attempts += 1;
                 outcomes.next().expect("no more scripted attempts")
             },
+            &waits,
             |wait| sleeps.push(wait.as_secs()),
         );
         (result, attempts, sleeps)
@@ -2173,8 +2259,7 @@ mod signing_retry_tests {
 
     #[test]
     fn rate_limits_are_retried_after_a_backoff() {
-        let (result, attempts, sleeps) =
-            script(vec![Err(SigningFailure::Status(429)), Ok("signed")]);
+        let (result, attempts, sleeps) = script(vec![Err(status(429)), Ok("signed")]);
         assert_eq!(result.unwrap(), "signed");
         assert_eq!((attempts, sleeps), (2, vec![1]));
         let (result, attempts, sleeps) = script(vec![
@@ -2187,21 +2272,48 @@ mod signing_retry_tests {
     }
 
     #[test]
-    fn server_errors_stop_after_four_attempts() {
+    fn retry_after_is_honoured_on_429_and_503_and_capped() {
+        let after = |status: u16, seconds: u64| SigningFailure::Status {
+            status,
+            retry_after: Some(Duration::from_secs(seconds)),
+        };
         let (result, attempts, sleeps) = script(vec![
-            Err(SigningFailure::Status(503)),
-            Err(SigningFailure::Status(504)),
-            Err(SigningFailure::Status(500)),
-            Err(SigningFailure::Status(502)),
+            Err(after(429, 7)),
+            Err(after(503, 3)),
+            Err(after(429, 3600)),
+            // Retry-After on other statuses is not a rate-limit answer.
+            Err(after(500, 9)),
+            Ok("signed"),
+        ]);
+        assert_eq!(result.unwrap(), "signed");
+        assert_eq!((attempts, sleeps), (5, vec![7, 3, 60, 8]));
+        let (result, attempts, sleeps) = script(vec![Err(after(403, 5))]);
+        assert!(result.unwrap_err().to_string().contains("HTTP status 403"));
+        assert_eq!((attempts, sleeps), (1, vec![]));
+    }
+
+    #[test]
+    fn server_errors_stop_after_six_attempts() {
+        let (result, attempts, sleeps) = script(vec![
+            Err(status(503)),
+            Err(status(504)),
+            Err(status(500)),
+            Err(status(429)),
+            Err(status(500)),
+            Err(status(429)),
         ]);
         let error = result.unwrap_err().to_string();
-        assert!(error.contains("HTTP status 502"), "{error}");
-        assert_eq!((attempts, sleeps), (4, vec![1, 2, 4]));
+        assert!(
+            error.contains("HTTP status 429 after 6 attempts"),
+            "{error}"
+        );
+        assert!(error.contains("fewer workers"), "{error}");
+        assert_eq!((attempts, sleeps), (6, WAITS.to_vec()));
     }
 
     #[test]
     fn other_client_errors_and_invalid_answers_are_not_retried() {
-        let (result, attempts, sleeps) = script(vec![Err(SigningFailure::Status(403))]);
+        let (result, attempts, sleeps) = script(vec![Err(status(403))]);
         assert!(result.unwrap_err().to_string().contains("HTTP status 403"));
         assert_eq!((attempts, sleeps), (1, vec![]));
         let (result, attempts, _) = script(vec![Err(SigningFailure::Invalid(
@@ -2209,5 +2321,40 @@ mod signing_retry_tests {
         ))]);
         assert_eq!(result.unwrap_err().to_string(), "catalog missing href");
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn backoff_schedules_are_spread_and_bounded() {
+        let a = signing_waits(1);
+        let b = signing_waits(2);
+        assert_ne!(a, b, "different seeds spread retries");
+        assert_eq!(a, signing_waits(1));
+        for waits in [a, b, signing_waits(u64::MAX), signing_waits(0)] {
+            assert_eq!(waits.len(), WAITS.len());
+            for (wait, base) in waits.iter().zip(WAITS) {
+                let wait = wait.as_secs_f64();
+                assert!((base as f64..2.0 * base as f64).contains(&wait), "{wait}");
+            }
+            let total: f64 = waits.iter().map(Duration::as_secs_f64).sum();
+            assert!((31.0..62.0).contains(&total), "{total}");
+        }
+    }
+
+    #[test]
+    fn signing_trace_fields_carry_no_query_or_token() {
+        let canonical = "https://hls2euwest.blob.core.windows.net/hls2/S30/18/M/VS/HLS.B04.tif";
+        for object in [
+            canonical.to_string(),
+            format!("{canonical}?sp=rl&sr=c&sig=SECRET-TOKEN&se=2099-01-01T00%3A00%3A00Z"),
+        ] {
+            let fields = crate::http_transport::signing_fields(&object);
+            assert_eq!(fields["host"], "hls2euwest.blob.core.windows.net");
+            assert_eq!(fields["container"], "hls2");
+            assert_eq!(fields["source"], "HLS.B04.tif");
+            let text = fields.to_string();
+            for leak in ["?", "sig", "SECRET", "se=", "sp=", "href", "sas"] {
+                assert!(!text.contains(leak), "{leak} in {text}");
+            }
+        }
     }
 }

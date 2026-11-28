@@ -317,6 +317,121 @@ fn signed_locators_are_refused_by_the_driver() {
     assert!(!error.contains("test-only"), "{error}");
 }
 
+fn binary(args: &[&str], stdin: &str) -> std::process::Output {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tile-ripper"))
+        .args(args)
+        .env_remove("TILE_RIPPER_COG_BACKEND")
+        .env_remove("TILE_RIPPER_HTTP_TRACE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+fn lines(output: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_unit_stream_reports_each_failure_and_runs_the_units_after_it() {
+    let prepared =
+        acquisition::prepare(&request(fixture_path()), &mut LayoutCache::default()).unwrap();
+    let units = prepared.units(1).unwrap();
+    let mut edited = units[0].clone();
+    edited.sources[0].window.y = 16;
+    let text = |unit: &Unit| serde_json::to_string(unit).unwrap();
+    let input = [
+        text(&units[0]),
+        "{\"not\": \"a unit\", \"locator\": \"https://example.invalid/a.tif?sig=test-only\"}"
+            .into(),
+        String::new(),
+        text(&edited),
+        text(&units[1]),
+    ]
+    .join("\n");
+    let output = binary(&["run", "-"], &input);
+    assert!(!output.status.success(), "a failed unit must fail the run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("2 of 4 work units failed"), "{stderr}");
+    let records = lines(&output.stdout);
+    assert_eq!(records.len(), 4, "{records:?}");
+    assert_eq!(records[0]["status"], "complete");
+    assert_eq!(records[0]["unit"], units[0].id.as_str());
+    assert_eq!(records[1]["status"], "failed");
+    assert_eq!(records[1]["line"], 2);
+    assert!(records[1]["unit"].is_null() && records[1]["job"].is_null());
+    assert!(records[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not a work unit"));
+    assert_eq!(records[2]["status"], "failed");
+    assert_eq!(records[2]["line"], 4);
+    assert_eq!(records[2]["unit"], edited.id.as_str());
+    assert_eq!(records[2]["job"], edited.job.as_str());
+    assert!(
+        records[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not match its contents"),
+        "{records:?}"
+    );
+    assert_eq!(records[3]["status"], "complete");
+    assert_eq!(records[3]["unit"], units[1].id.as_str());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("test-only"), "{stdout}");
+
+    // An all-good stream succeeds; a single-unit file still runs.
+    let output = binary(
+        &["run", "-"],
+        &format!("{}\n{}\n", text(&units[0]), text(&units[1])),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(lines(&output.stdout).len(), 2);
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("single-unit.json");
+    std::fs::write(&file, serde_json::to_string_pretty(&units[1]).unwrap()).unwrap();
+    let output = binary(&["run", file.to_str().unwrap()], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(lines(&output.stdout)[0]["status"], "complete");
+}
+
+#[test]
+fn target_mib_accepts_fractions_and_refuses_non_positive_sizes() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("units-request.json");
+    std::fs::write(
+        &file,
+        serde_json::to_string(&request(fixture_path())).unwrap(),
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let count = |mib: &str| {
+        let output = binary(&["units", path, "--target-mib", mib], "");
+        assert!(output.status.success(), "{mib}: {output:?}");
+        lines(&output.stdout).len()
+    };
+    assert_eq!(count("0.25"), 1);
+    // One byte per unit splits at each 16-pixel block row.
+    assert_eq!(count("0.000001"), 2);
+    for mib in ["0", "-1", "abc", "inf", "0.0000000001"] {
+        let output = binary(&["units", path, "--target-mib", mib], "");
+        assert!(!output.status.success(), "{mib}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("expected a positive number of MiB"),
+            "{mib}: {stderr}"
+        );
+    }
+}
+
 /// Live and read-only: two southern HLS S30 scenes of one band over a ~3 km
 /// reach of the Ucayali River (inside the bench/hls_river_30day.py AOI), on
 /// Planetary Computer. Run with

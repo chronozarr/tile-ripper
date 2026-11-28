@@ -13,8 +13,10 @@ use std::{
 
 pub(crate) struct Trace {
     id: u64,
+    client: &'static str,
     status: Option<u16>,
-    bytes: usize,
+    /// Body bytes read; null for requests whose body the caller does not count.
+    bytes: Option<usize>,
 }
 
 fn output() -> Option<&'static Mutex<File>> {
@@ -51,25 +53,56 @@ impl Trace {
 
     pub(crate) fn start(method: &Method, url: &Url, headers: &HeaderMap) -> Option<Self> {
         output()?;
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         // File names identify the pinned HLS objects without copying signed
         // routes. A synthetic route's query cannot enter this event.
         let source = url
             .path_segments()
             .and_then(|mut parts| parts.next_back())
             .unwrap_or("");
-        event(serde_json::json!({
-            "event":"start", "id":id, "client":"native", "method":method.as_str(),
-            "source":source,
-            "range": headers.get(reqwest::header::RANGE).and_then(|v| v.to_str().ok()),
-            "conditional": headers.contains_key(reqwest::header::IF_MATCH),
-        }));
-        Some(Self {
+        Some(Self::begin(
+            "native",
+            Some(0),
+            serde_json::json!({
+                "method": method.as_str(),
+                "source": source,
+                "range": headers.get(reqwest::header::RANGE).and_then(|v| v.to_str().ok()),
+                "conditional": headers.contains_key(reqwest::header::IF_MATCH),
+            }),
+        ))
+    }
+
+    /// One request to the Planetary Computer signing service for `object`, a
+    /// canonical blob URL. Records the object's host, container and file name
+    /// only: never the signing request's query or the grant it returns.
+    pub(crate) fn signing(object: &str) -> Option<Self> {
+        output()?;
+        Some(Self::begin("signing", None, signing_fields(object)))
+    }
+
+    /// One STAC catalog search. Records the catalog host and collection only;
+    /// the search parameters stay out of the trace.
+    pub(crate) fn catalog(url: &Url, collection: &str) -> Option<Self> {
+        output()?;
+        Some(Self::begin(
+            "catalog",
+            None,
+            serde_json::json!({"method": "GET", "host": url.host_str(), "source": collection}),
+        ))
+    }
+
+    fn begin(client: &'static str, bytes: Option<usize>, mut fields: serde_json::Value) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        fields["event"] = "start".into();
+        fields["id"] = id.into();
+        fields["client"] = client.into();
+        event(fields);
+        Self {
             id,
+            client,
             status: None,
-            bytes: 0,
-        })
+            bytes,
+        }
     }
 
     pub(crate) fn received(&mut self, status: u16) {
@@ -77,14 +110,35 @@ impl Trace {
     }
 
     pub(crate) fn body(&mut self, bytes: usize) {
-        self.bytes += bytes;
+        *self.bytes.get_or_insert(0) += bytes;
     }
+}
+
+/// Start-event fields for signing `object`: host, container and file name of
+/// the blob, with nothing taken from any query string.
+pub(crate) fn signing_fields(object: &str) -> serde_json::Value {
+    let url = Url::parse(object).ok();
+    let mut parts = url
+        .as_ref()
+        .and_then(|url| url.path_segments())
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty());
+    let container = parts.next();
+    let source = parts.next_back().or(container);
+    serde_json::json!({
+        "method": "GET",
+        "host": url.as_ref().and_then(|url| url.host_str()),
+        "container": container,
+        "source": source,
+    })
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        event(
-            serde_json::json!({"event":"end", "id":self.id, "client":"native", "status":self.status, "bytes":self.bytes}),
-        );
+        event(serde_json::json!({
+            "event": "end", "id": self.id, "client": self.client,
+            "status": self.status, "bytes": self.bytes,
+        }));
     }
 }

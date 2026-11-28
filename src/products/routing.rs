@@ -306,6 +306,11 @@ pub(crate) fn validate_planetary_object(href: &str) -> Result<()> {
 }
 /// Validate an untrusted signer response without exposing its bearer query.
 pub fn validate_signature(canonical: &str, signed: &str) -> Result<()> {
+    validate_signature_until(canonical, signed, 30)
+}
+/// `validate_signature`, also requiring the grant to remain valid for at least
+/// `remaining_seconds` from now.
+fn validate_signature_until(canonical: &str, signed: &str, remaining_seconds: i64) -> Result<()> {
     let u = Url::parse(canonical)?;
     let s = Url::parse(signed).map_err(|_| "signer returned invalid URL")?;
     if u.scheme() != s.scheme()
@@ -361,16 +366,22 @@ pub fn validate_signature(canonical: &str, signed: &str) -> Result<()> {
     }) {
         return fail("Planetary Computer signature is not yet valid; explicitly replan when the signing policy permits access");
     }
-    if expires.timestamp() <= now as i64 + 30 {
+    if expires.timestamp() <= now as i64 + remaining_seconds {
         return fail("Planetary Computer signature expired or too near expiry; explicitly create a fresh plan for the same canonical object");
     }
     Ok(())
 }
 
-/// Bearer grants live only for one product preparation. A verified container
-/// grant may authorize another exact object in that same host/container; a
-/// blob grant is reusable only for its original canonical object. No token is
-/// serialized, refreshed, or used to list the container.
+/// A unit worker signs again rather than reuse a grant this close to expiry.
+#[cfg(feature = "native-cog")]
+pub(crate) const UNIT_GRANT_MARGIN_SECONDS: i64 = 5 * 60;
+
+/// Bearer grants live only for one product preparation, or for one unit
+/// worker. A verified container grant may authorize another exact object in
+/// that same host/container; a blob grant is reusable only for its original
+/// canonical object. No token is serialized or used to list the container.
+/// Product preparation never refreshes a grant; a unit worker replaces one
+/// that is within `UNIT_GRANT_MARGIN_SECONDS` of expiry.
 #[derive(Default)]
 pub(crate) struct PlanetarySignatures {
     containers: BTreeMap<(String, String), String>,
@@ -384,9 +395,16 @@ impl PlanetarySignatures {
         fetch: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
         validate_planetary_locator(product, canonical)?;
-        self.sign_admitted(canonical, fetch)
+        self.sign_admitted(canonical, fetch, None)
     }
-    /// Sign a work unit's canonical object, which carries no product id.
+    #[cfg(all(test, feature = "native-cog"))]
+    pub(crate) fn containers_mut(&mut self) -> &mut BTreeMap<(String, String), String> {
+        &mut self.containers
+    }
+    /// Sign a work unit's canonical object, which carries no product id. A
+    /// cached grant is reused only while it passes every check a fresh one
+    /// does and stays valid for `UNIT_GRANT_MARGIN_SECONDS`; otherwise the
+    /// object is signed again.
     #[cfg(feature = "native-cog")]
     pub(crate) fn sign_unit_object(
         &mut self,
@@ -394,12 +412,16 @@ impl PlanetarySignatures {
         fetch: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
         validate_planetary_object(canonical)?;
-        self.sign_admitted(canonical, fetch)
+        self.sign_admitted(canonical, fetch, Some(UNIT_GRANT_MARGIN_SECONDS))
     }
+    /// `renew_within`: `None` fails on a cached grant that no longer
+    /// validates; `Some(margin)` discards it and fetches a new one when it
+    /// fails validation with that much remaining lifetime required.
     fn sign_admitted(
         &mut self,
         canonical: &str,
         fetch: impl FnOnce() -> Result<String>,
+        renew_within: Option<i64>,
     ) -> Result<String> {
         let mut url = Url::parse(canonical)?;
         let scope = (
@@ -419,11 +441,25 @@ impl PlanetarySignatures {
         {
             url.set_query(Some(query));
             let signed = url.to_string();
-            // Revalidate object identity, grant and expiry on every use. An
-            // expiring grant fails the preparation rather than fetching a new
-            // authorization halfway through its already selected sources.
-            validate_signature(canonical, &signed)?;
-            return Ok(signed);
+            // Revalidate object identity, grant and expiry on every use. In
+            // product preparation an expiring grant fails the preparation
+            // rather than fetching a new authorization halfway through its
+            // already selected sources. A unit worker prepares each unit
+            // separately, so it replaces the grant instead.
+            match renew_within {
+                None => {
+                    validate_signature(canonical, &signed)?;
+                    return Ok(signed);
+                }
+                Some(margin) => {
+                    if validate_signature_until(canonical, &signed, margin).is_ok() {
+                        return Ok(signed);
+                    }
+                    if self.blobs.remove(canonical).is_none() {
+                        self.containers.remove(&scope);
+                    }
+                }
+            }
         }
         let signed = fetch()?;
         validate_signature(canonical, &signed)?;

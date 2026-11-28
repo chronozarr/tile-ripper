@@ -1029,34 +1029,21 @@ fn prepare_on_with_native_selection(
         output: request.sink.clone(),
     })
 }
-/// Prepare one work unit on a worker. The unit's identities and metadata pages
-/// replace the HEAD and header reads of ordinary preparation; every range
-/// request still carries `If-Match`, so a changed source fails the unit.
+/// Prepare one work unit with a one-shot [`crate::units::Worker`]. To run
+/// many units in one process, keep one worker and call its `prepare`, so
+/// signing grants are reused across units.
 #[cfg(feature = "native-cog")]
 pub fn prepare_unit(unit: &crate::units::Unit) -> Result<Prepared> {
-    let _quiet = crate::diagnostics::QuietNative::enter();
-    unit.validate()?;
-    if crate::cog::backend_from_environment()? != crate::cog::Backend::Native {
-        return fail("work units require the native COG backend; set TILE_RIPPER_COG_BACKEND=native or build without the gdal feature");
-    }
-    let signed = if unit
-        .sources
-        .iter()
-        .any(|source| source.access == crate::units::Access::PlanetaryComputer)
-    {
-        let client = crate::products::client()?;
-        unit.signed_request(|href| crate::products::planetary_signature(&client, href))
-            .map_err(|e| safe_error(&unit.request, "sign unit", e))?
-    } else {
-        unit.request.clone()
-    };
-    prepare_signed_unit(unit, &signed)
+    crate::units::Worker::new().prepare(unit)
 }
 /// Prepare a validated unit against `request`, the unit's request with any
 /// signed locators in place. Identities and header pages are bound to the
 /// locator actually read, so everything here uses `request`.
 #[cfg(feature = "native-cog")]
-fn prepare_signed_unit(unit: &crate::units::Unit, request: &Request) -> Result<Prepared> {
+pub(crate) fn prepare_signed_unit(
+    unit: &crate::units::Unit,
+    request: &Request,
+) -> Result<Prepared> {
     let prepared = (|| -> Result<Prepared> {
         let Source::Assets { assets } = &request.source else {
             unreachable!("validated work unit")
@@ -1321,7 +1308,11 @@ pub(crate) fn safe_error(
             }
         }
     }
-    // Native errors sometimes contain resolved URLs not present in the input catalog request.
+    format!("{stage}: {}", scrub_urls(message)).into()
+}
+/// Replace every http(s) URL in `message` with `[source]`. Native errors
+/// sometimes contain resolved URLs not present in the input request.
+pub(crate) fn scrub_urls(mut message: String) -> String {
     for scheme in ["https://", "http://"] {
         while let Some(start) = message.find(scheme) {
             let end = message[start..]
@@ -1330,7 +1321,7 @@ pub(crate) fn safe_error(
             message.replace_range(start..end, "[source]");
         }
     }
-    format!("{stage}: {message}").into()
+    message
 }
 
 #[derive(Clone, PartialEq)]
