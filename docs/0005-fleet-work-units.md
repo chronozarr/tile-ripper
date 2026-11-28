@@ -1,6 +1,7 @@
 # ADR 0005 — Fleet work units
 
-Status: first slice implemented on `claude/fleet-units`, 2026-11-24.
+Status: first slice implemented on `claude/fleet-units`, 2026-11-24; Python
+binding added 2026-11-27.
 Unreleased. Base: tag `pre-fleet-2026-11-24`.
 
 ## Goal
@@ -165,6 +166,58 @@ tile-ripper run unit.json                                      # one unit
 tile-ripper run - < units.jsonl                                # many units
 ```
 
+Python (`python/`, module `tile_ripper`):
+
+```python
+import tile_ripper
+
+units = tile_ripper.units(request, target_mib=64.0)  # driver: list of JSON strings
+worker = tile_ripper.Worker()                         # worker, once per process
+for unit in incoming:
+    stream = worker.stream(unit)                      # raises tile_ripper.Error
+    for chunk in stream:
+        consume(chunk.array, chunk.asset_id, chunk.window)
+    record(stream.receipt)                            # dict; None until exhausted
+```
+
+- `units(request, target_mib=64.0)` takes a dict or a JSON string, a plain
+  request or a product request (a `product` key selects `products::prepare`),
+  and returns each unit as the same JSON string `tile-ripper units` prints for
+  that input. Units are hash-bound; pass them on unchanged.
+- `Worker()` wraps one `units::Worker`, so grants and connections are kept
+  across its units. `worker.stream(unit)` prepares the unit and returns a
+  `UnitStream` over `Prepared::into_stream` with the default capacity of one
+  queued chunk, so the engine runs at most one chunk ahead of the consumer.
+- Each `Chunk` has `array` (numpy, shape `(window height, window width)`, the
+  engine's dtype) and the engine chunk's fields: `node_id`, `asset_id`,
+  `datetime`, `variable`, `indices`, `window` (source pixels of the asset),
+  `transform`, `crs`, `nodata`, `scale`, `offset`, `coordinates`. The array
+  takes ownership of the decoded `Vec`; no pixel copy is made between the
+  engine and numpy.
+- Chunks are provisional until the iterator is exhausted. Exhaustion runs the
+  stream's post-execution source checks; only then is `stream.receipt` set,
+  with the same content `tile-ripper run` prints. Write the receipt last.
+- Any failure (request, unit parsing, validation, signing, reads,
+  revalidation) raises `tile_ripper.Error` with the message `run -` would
+  print for that unit, scrubbed of URLs. A failed stream ends; the worker
+  stays usable for the next unit.
+- The GIL is released while a unit is prepared, while the engine fetches and
+  decodes up to each chunk, and while `units` prepares and splits a request.
+  It is held only to build each chunk's Python objects.
+- The extension is built against the stable ABI for Python 3.10 and later
+  (one `cp310-abi3` wheel), with the root crate's `native-cog` feature only.
+  It is a workspace member, so it shares `Cargo.lock` and `target/`; cargo
+  commands run at the repository root still select only the root package.
+
+Build and test with uv from the repository root:
+
+```sh
+uv sync --project python                    # builds the extension with maturin
+cargo build --locked --no-default-features --features native-cog  # CLI for the comparisons
+uv run --project python pytest -q python/tests/test_units.py
+uv build --wheel python                     # cp310-abi3 wheel
+```
+
 `units` accepts a plain request or a product request. A product request is
 prepared on its credential-free route (`products::prepare`), which is
 Planetary Computer for HLS and Landsat.
@@ -213,6 +266,15 @@ asset larger than the target is split into strips of whole block rows.
 - Splitting is by horizontal strips only.
 - Tests cover local files and a loopback HTTP store. `If-Match` on range
   requests against real hosts is unverified.
+- The Python tests run offline on the committed 32×32 Int16 fixture and
+  compare against the CLI. That the stream yields before the whole unit is
+  fetched follows from the engine's bounded channel but is not tested through
+  the binding. The binding has not been run against a remote or Planetary
+  Computer unit.
+- No writer exists yet. A chunk's fields place it within its asset's source
+  grid, but a unit carries only its own strip of each asset's selection, so a
+  worker cannot size a job-wide output array or index it among the job's
+  observations without a layout the driver publishes (see Next).
 - Behaviour changes outside units: inspecting a second band of an asset now
   reuses the header pages read for the first; signing in ordinary product
   preparation uses the longer retry schedule above; trace end events carry the
@@ -220,9 +282,10 @@ asset larger than the target is split into strips of whole block rows.
 
 ## Next
 
-1. Python binding: `units(request)` and `stream(unit)` yielding numpy arrays,
-   plus the reference worker that writes chunks to a Zarr array and the
-   receipt last.
+1. Reference Zarr worker over the Python binding. It needs an output layout
+   decision first: the engine's Zarr output names one group per selection
+   (`observations/{index}`, shape of the selection window), and neither the
+   index nor the selection window is known to a worker holding one strip.
 2. Earthdata sessions in unit mode, and measuring the Ucayali HLS workload
    on Planetary Computer as 1, 4 and 16 workers.
 3. Streaming driver: discovery pages in, units out, with per-unit budgets

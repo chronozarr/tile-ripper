@@ -7,6 +7,13 @@ publish = false
 license = "Apache-2.0"
 description = "Inspectable native acquisition for narrow STAC/COG and scientific Zarr profiles"
 
+# The Python binding is a member so it shares this lockfile and target
+# directory; commands run here still select only this package. Vendored
+# crates and the example consumer keep their own manifests and lockfiles.
+[workspace]
+members = ["python"]
+exclude = ["vendor", "consumers"]
+
 [features]
 default = ["gdal"]
 gdal = ["dep:gdal"]
