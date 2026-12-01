@@ -37,11 +37,16 @@ review_hooks = [
 # Tasks use claude-sonnet unless they set `provider` themselves.
 # Use claude-opus for reviewer tasks and as the lieutenant provider.
 # Use claude-haiku for small tasks with one edit site and one check.
+#
+# claude-sonnet and claude-haiku are worker providers. They carry a shell that
+# may run cargo fmt, cargo check, cargo clippy and cargo test, and nothing
+# else. The runner rejects that shell for researcher and reviewer tasks, so
+# those tasks must set `provider = "claude-opus"`.
 provider = "claude-sonnet"
 
 [providers.claude-sonnet]
 default_agent = "sonnet"
-base_url = "claude-code://daily?max_turns=60&timeout=1800"
+base_url = "claude-code://daily?max_turns=60&timeout=1800&tools=Read,Glob,Grep,Edit,Write,NotebookEdit,Bash&allowed_tools=Bash(cargo%20fmt%20*),Bash(cargo%20check%20*),Bash(cargo%20clippy%20*),Bash(cargo%20test%20*)"
 
 [providers.claude-opus]
 default_agent = "opus"
@@ -49,7 +54,7 @@ base_url = "claude-code://deep?max_turns=32&timeout=1200"
 
 [providers.claude-haiku]
 default_agent = "haiku"
-base_url = "claude-code://fast?max_turns=32&timeout=1200"
+base_url = "claude-code://fast?max_turns=32&timeout=1200&tools=Read,Glob,Grep,Edit,Write,NotebookEdit,Bash&allowed_tools=Bash(cargo%20fmt%20*),Bash(cargo%20check%20*),Bash(cargo%20clippy%20*),Bash(cargo%20test%20*)"
 
 [tool_policy]
 restrict_run_bash = true
@@ -71,5 +76,4 @@ deny_files = []
 ignore_files = ["Cargo.lock"]
 
 [conventions]
-# Add project-specific rules here for the agent to follow
-# style = "Prefer functional over OOP"
+shell = "Workers may run only cargo fmt, cargo check, cargo clippy and cargo test, one command per call with no pipes or chaining. Any other shell command is denied and fails the attempt; use the Read, Glob and Grep tools instead of shell commands for reading and searching. Give cargo check, cargo clippy and cargo test a 600000 ms timeout."

@@ -310,6 +310,12 @@ files, describe each one and its purpose.
 Not "check lint" but `cargo clippy --locked --all-targets -- -D warnings`.
 The worker should be able to copy-paste these.
 
+Workers can run four shell commands: `cargo fmt`, `cargo check`,
+`cargo clippy` and `cargo test`. Any other shell command is denied, and a
+denial fails the whole attempt. Verify steps must use only those four. For a
+check that needs another tool, such as `rg`, describe what the worker should
+confirm by reading the file.
+
 ### File claim semantics
 
 Use explicit intent over ambiguous shorthand.
