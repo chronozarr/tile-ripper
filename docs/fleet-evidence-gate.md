@@ -1,0 +1,160 @@
+# Fleet evidence gate: thresholds
+
+Status: thresholds set by the operator on 1 December 2026. They are frozen
+from the commit that puts this file on `main`. No trial may run before that
+commit, and no threshold may change after it.
+
+## What this gate decides
+
+Whether the fleet work units of ADR 0005 (`docs/0005-fleet-work-units.md`)
+meet the ADR's own goals on one live workload. The result decides whether any
+item under "Frozen until the measurement is in" in `.dgov/governor.md` can be
+unfrozen.
+
+## Frozen inputs
+
+- Workload: Ucayali HLS 30-day. T18MVS, 1 to 30 July 2025, eight dates, 32
+  pinned HLS S30 v2 assets on Planetary Computer, bands B03, B04, B8A and
+  Fmask, native 333 x 332 grid.
+- Harness: `bench/units_scaling.py`, release binary, HTTP trace on.
+- Code: the `main` commit that contains ADR 0005. Record its hash and the
+  binary's SHA-256 in the results.
+- A changed ETag on any asset invalidates the session.
+
+## Earlier measurements, for orientation only
+
+From `docs/stack-review/hls-river-http16.md` and `hls-river-parallel16.md`
+(28 October 2026, one process, laptop link). These are not thresholds: that
+workflow also encoded and analysed, and it predates first-use batching.
+
+| Quantity | Value |
+|---|---|
+| Requests | 270: 96 HEAD, 32 header GET, 142 payload GET |
+| Payload bytes | 13,810,214 |
+| Header bytes | 262,144 |
+| Wall time, HTTP ceiling 4 | 12.30 s median |
+| Wall time, HTTP ceiling 16 | 5.06 to 5.16 s median |
+| Peak process-tree RSS | 209 MiB |
+
+Two consequences for this gate:
+
+- The job is 13.2 MiB in about 5 seconds. It is bound by request latency, not
+  bandwidth, so it can run from a laptop.
+- Raising the HTTP ceiling from 4 to 16 in one process cut wall time 58%.
+  Concurrency alone changes the result, so wall-time thresholds below compare
+  configurations at a stated total concurrency.
+
+## Configurations
+
+All thresholds are ratios against `unsplit` measured in the same session.
+No absolute wall-time threshold is used.
+
+| Name | Role |
+|---|---|
+| `unsplit` | Reference: one process, `tile-ripper stream` |
+| `units-g20-w1-stream` | 20 units, one long-lived worker |
+| `units-g20-w4-stream` | 20 units, four workers |
+| `units-g20-w16-stream` | 20 units, sixteen workers |
+
+Other configurations in the harness may run and are reported as exploratory.
+They do not gate.
+
+## Hard gates
+
+Any failure is a NO-GO regardless of the thresholds below.
+
+- H1. Every unit configuration delivers arrays identical to `unsplit`, sample
+  for sample.
+- H2. No unit fails. No payload request ends in 429 or 5xx after retries.
+- H3. Workers issue zero HEAD requests and zero header GETs.
+- H4. No signed URL, query string or credential appears in any unit file,
+  receipt or trace.
+
+## Thresholds
+
+Goal 1, close to the fetch-only floor:
+
+| Id | Measure | Threshold |
+|---|---|---|
+| T1 | Worker payload GETs / `unsplit` payload GETs | <= 1.15 |
+| T2 | Worker bytes received / selected compressed payload | <= 1.02 |
+| T3 | Signing requests per session | <= workers x containers |
+| T4 | Driver plus worker requests / `unsplit` requests | <= 1.10 |
+
+T1 allows for strips cutting some coalesced tile groups. T2 is the `unsplit`
+ratio from 28 October (1.019); workers carry their header pages, so they should
+sit below it.
+
+Goal 2, bounded memory per worker:
+
+| Id | Measure | Threshold |
+|---|---|---|
+| T5 | Peak RSS of any worker process | <= 256 MiB |
+| T6 | Peak worker RSS at w16 / at w1 | <= 1.10 |
+
+One job size cannot show that memory is independent of job size. T6 shows only
+that it is independent of worker count.
+
+Goal 3, scales by adding stateless workers:
+
+| Id | Measure | Threshold |
+|---|---|---|
+| T7 | Total wall, w1 / `unsplit` | <= 1.25 |
+| T8 | Workers wall, w4 / w1 | <= 0.60 |
+| T9 | Workers wall, w16 / w4 | <= 1.00 |
+
+T7 bounds the cost of splitting. T8 asks four workers to finish in at most 60%
+of one worker's time. T9 asks only that sixteen workers are no slower than
+four: on a 5-second job, process start and signing may leave nothing more to
+gain, and that outcome is recorded, not failed.
+
+Total HTTP concurrency is recorded, not controlled (decided 1 December 2026).
+`tile-ripper run` has no concurrency option, so sixteen workers may issue up
+to sixteen times the concurrent requests of one. No per-worker ceiling is
+added for this gate. Each run reports its peak concurrent requests, counted
+from the start and end events of every process's HTTP trace, and T8 and T9 are
+reported beside those peaks. A T8 or T9 pass is evidence that more workers
+finish sooner. It is not evidence that workers beat one process at the same
+concurrency.
+
+The harness does not compute that peak yet. It must before the first trial.
+
+Goal 4, embeds as a library:
+
+- T10. The Python binding, run on the same 20 units, yields arrays identical to
+  the CLI workers. Pass or fail.
+
+## Statistical protocol
+
+From `study/04-benchmarks.md` section 8.
+
+- 10 trials per configuration per session, interleaved and order-randomised.
+- 2 sessions on different days and at different times of day.
+- Report median and IQR. Each ratio is a ratio of medians with a bootstrap 95%
+  confidence interval.
+- A threshold passes in a session when the whole interval is on the passing
+  side. An interval that straddles the threshold is "inconclusive".
+- No trial is dropped after its result is seen. A session with a provider
+  outage is repeated whole and the abandoned session is kept and reported.
+
+Cost: 4 configurations x 10 trials x 2 sessions = 80 runs, roughly 25,000
+requests to Planetary Computer in total at about 300 per run.
+
+## Decision rule
+
+- GO: H1 to H4 hold, and T1 to T8 and T10 pass in both sessions.
+- NO-GO: any hard gate fails, or T1, T2 or T7 fails in either session.
+- INCONCLUSIVE: anything else. Nothing is unfrozen. The report names the
+  thresholds that did not resolve and what would resolve them.
+
+GO does not unfreeze the list. It lets the operator unfreeze items one at a
+time.
+
+## Scope decisions
+
+- Both sessions run from the operator's laptop. The job is bound by request
+  latency, not bandwidth.
+- This gate uses one job. No larger job of the same product is added. As a
+  result, goal 2 is tested against worker count only, and goal 3 is tested on
+  a job where fixed costs dominate. A GO from this gate does not show that
+  memory is independent of job size or that scaling holds on larger jobs.
