@@ -1994,6 +1994,9 @@ mod wave2_identity_tests {
             crs: "EPSG:4326".into(),
             bbox: [-75.075, -7.68, -74.985, -7.59],
         };
+        // The GDAL-free projection layer enforces this hemisphere guard;
+        // GDAL/PROJ itself accepts the source's extended northern coordinates.
+        #[cfg(not(feature = "gdal"))]
         assert!(crate::spatial::native_mask_for_selection(
             &aoi,
             &layout,

@@ -1,8 +1,8 @@
 # ADR 0004 — Same-grid time stacking and the Chronozarr bridge
 
-Status: local implementation and review fixes, 2026-10-28. Unreleased.
+Status: proposed in draft PRs, 2026-10-28. Unreleased.
 The original stacking commit is `dffca42`; its parent is `e98c448` in the
-PR #3–#6 dependency chain. This document describes the current local behavior,
+PR #3–#6 dependency chain. This document describes the proposed checkout behavior,
 not the merge or release status of those dependencies.
 
 ## Purpose
@@ -27,6 +27,8 @@ reprojects, mosaics, composites, deduplicates acquisitions or changes stored
 calibration. No new Rust encoder, product profile or general plugin system is
 introduced. Product expansion remains held after the matched real-analysis
 comparison below found no speed advantage for this workflow.
+See the [PR packaging record](stack-review/pr-packaging.md) for the dependency
+order and current checks.
 
 ## Persistent scientific stack
 
@@ -194,8 +196,8 @@ full source descriptors remain equal. The matched rerun still favors Python
 The later [HTTP timeline follow-up](stack-review/hls-river-http.md) found that
 four Python workers could issue 16 simultaneous source requests. It removed
 two adjacent native reader HEADs while preserving fresh preparation/pre/post
-checks, reducing native runtime 15.8% in interleaved controls. Current default
-medians are effectively tied (native 10.88 s, Python 10.92 s); with both paths
+checks, reducing native runtime 15.8% in interleaved controls. At that stage, default
+medians were effectively tied (native 10.88 s, Python 10.92 s); with both paths
 capped at four actual requests, native retains a small 6.0% overhead (11.08 s
 versus 10.45 s). All 18 timed outputs match the original values, masks and
 provenance. The extra archive and bridge still require an acquisition use case;
