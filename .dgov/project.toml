@@ -33,14 +33,18 @@ review_hooks = [
   # "detect-secrets-hook --baseline .secrets.baseline {file}",  # Example: secrets
 ]
 
-# OpenAI-compatible worker provider.
-# Configure this before running executable worker plans.
-# provider = "your-provider"
+# Workers run through the local Claude Code CLI; no API key is used.
+# Tasks use claude-sonnet unless they set `provider = "claude-opus"`.
+# Use claude-opus for reviewer tasks and as the lieutenant provider.
+provider = "claude-sonnet"
 
-# [providers.your-provider]
-# default_agent = "provider/model-name"
-# base_url = "https://provider.example.com/v1"
-# api_key_env = "YOUR_PROVIDER_API_KEY"
+[providers.claude-sonnet]
+default_agent = "sonnet"
+base_url = "claude-code://daily?max_turns=60&timeout=1800"
+
+[providers.claude-opus]
+default_agent = "opus"
+base_url = "claude-code://deep?max_turns=32&timeout=1200"
 
 [tool_policy]
 restrict_run_bash = true
