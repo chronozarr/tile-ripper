@@ -34,8 +34,9 @@ review_hooks = [
 ]
 
 # Workers run through the local Claude Code CLI; no API key is used.
-# Tasks use claude-sonnet unless they set `provider = "claude-opus"`.
+# Tasks use claude-sonnet unless they set `provider` themselves.
 # Use claude-opus for reviewer tasks and as the lieutenant provider.
+# Use claude-haiku for small tasks with one edit site and one check.
 provider = "claude-sonnet"
 
 [providers.claude-sonnet]
@@ -45,6 +46,10 @@ base_url = "claude-code://daily?max_turns=60&timeout=1800"
 [providers.claude-opus]
 default_agent = "opus"
 base_url = "claude-code://deep?max_turns=32&timeout=1200"
+
+[providers.claude-haiku]
+default_agent = "haiku"
+base_url = "claude-code://fast?max_turns=32&timeout=1200"
 
 [tool_policy]
 restrict_run_bash = true
