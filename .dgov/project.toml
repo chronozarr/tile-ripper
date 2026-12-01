@@ -8,8 +8,8 @@ source_extensions = [".rs"]
 # Run "dgov sentrux gate-save" after bootstrap and whenever you intentionally
 # refresh the architectural baseline for this repo.
 
-test_cmd = "cargo test"
-lint_cmd = "cargo clippy -- -D warnings"
+test_cmd = "cargo test --locked --no-default-features --features native-cog,native-hdf5,authenticated-http --all-targets -- --test-threads=1"
+lint_cmd = "cargo clippy --locked --no-default-features --features native-cog,native-hdf5,authenticated-http --all-targets -- -D warnings"
 format_cmd = "cargo fmt"
 lint_fix_cmd = "cargo clippy --fix --allow-dirty"
 format_check_cmd = "cargo fmt --check"
@@ -22,7 +22,7 @@ coverage_threshold = 2.0
 bootstrap_timeout = 300
 
 # Settlement timeout in seconds
-settlement_timeout = 120
+settlement_timeout = 600
 
 # Target line length for formatting and wrapping
 line_length = 99
