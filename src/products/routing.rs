@@ -397,7 +397,7 @@ impl PlanetarySignatures {
         validate_planetary_locator(product, canonical)?;
         self.sign_admitted(canonical, fetch, None)
     }
-    #[cfg(all(test, feature = "native-cog"))]
+    #[cfg(all(test, feature = "native-cog", not(feature = "gdal")))]
     pub(crate) fn containers_mut(&mut self) -> &mut BTreeMap<(String, String), String> {
         &mut self.containers
     }
