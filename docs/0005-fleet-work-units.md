@@ -1,7 +1,7 @@
 # ADR 0005 — Fleet work units
 
 Status: first slice implemented on `claude/fleet-units`, 2026-11-24; Python
-binding added 2026-11-27.
+binding added 2026-11-27; reference Zarr worker added 2026-11-30.
 Unreleased. Base: tag `pre-fleet-2026-11-24`.
 
 ## Goal
@@ -244,6 +244,58 @@ units either as one process per unit or as N long-lived `run -` workers.
 Packing: units fill to the target compressed payload and never mix hosts. An
 asset larger than the target is split into strips of whole block rows.
 
+## Reference Zarr worker
+
+`python/examples/zarr_worker.py` saves the chunks of units to a local Zarr
+store. It is an example to copy, usable as a module or a script, and needs the
+`zarr` package (a dev dependency of `python/`, Python 3.11 or later; the
+tests use Zarr 3, which writes Zarr format v3).
+
+```sh
+python zarr_worker.py manifest STORE < units.jsonl   # driver, once
+python zarr_worker.py run STORE < units.jsonl        # any number of workers
+```
+
+```
+STORE/manifest.json                  job hash; units in order, each with its
+                                     id and its sources' asset_id and window
+STORE/units/<unit id>/receipt.json   the unit's receipt, written last
+STORE/units/<unit id>/<array>/       one Zarr array per asset and variable
+```
+
+- Each array is one unit's strip of one asset: shape (strip height, strip
+  width), Zarr chunks (`chunk_edge`, `chunk_edge`), the chunk dtype, fill
+  value the chunk's nodata (0 if it has none). Attributes: `asset_id`,
+  `variable`, `datetime`, `window` (the strip, in source pixels), `transform`,
+  `crs`, `nodata`, `scale`, `offset`, `job`, `unit`. The array name is a hash
+  of the asset id and variable, so any identifier is safe as a path.
+- The engine's chunk grid starts at the strip's top-left corner, so each engine
+  chunk is one whole Zarr chunk and every write replaces a whole chunk. The
+  worker checks this for each chunk and fails the unit if it does not hold.
+  Concurrent workers on different units write different arrays.
+- A unit is written in `STORE/work/` and moved to `STORE/units/<unit id>` with
+  one rename after its receipt is written, so a unit prefix with a receipt is
+  complete. A rerun replaces the prefix: the old one is moved aside, then the
+  new one is moved in. If two processes run the same unit at once, the first to
+  publish stays and the other discards its copy; the contents are the same.
+  A crashed run leaves only a directory in `work/`.
+- `run` follows the contract of `tile-ripper run -`: one JSON line per unit
+  (the receipt, or a failure record with the unit id and error), later units
+  still run, and the exit status is non-zero if any unit failed.
+- `read(STORE)` refuses with the ids of the units that have no receipt, or if a
+  receipt names another unit or job than the manifest. Otherwise it returns,
+  for each (asset, variable), the strips concatenated along y in manifest order
+  and the combined window. It reads eagerly into numpy.
+
+Limits: values are the engine's pixels only; there are no validity, AOI-mask or
+quality arrays. A chunk the engine skipped because it lies wholly outside a
+polygon AOI is not written and reads as the fill value, which is
+indistinguishable from nodata pixels; a strip with no chunks at all has no
+array and the reader fills it. The store is a local directory (the atomic
+rename needs a POSIX file system, not an object store). Readers get one array
+per job and variable, with strips joined in memory; the combined array is not
+stored.
+
 ## Limits of this slice
 
 - COG sources only, on the native backend, reached anonymously, from local
@@ -271,10 +323,11 @@ asset larger than the target is split into strips of whole block rows.
   fetched follows from the engine's bounded channel but is not tested through
   the binding. The binding has not been run against a remote or Planetary
   Computer unit.
-- No writer exists yet. A chunk's fields place it within its asset's source
-  grid, but a unit carries only its own strip of each asset's selection, so a
-  worker cannot size a job-wide output array or index it among the job's
-  observations without a layout the driver publishes (see Next).
+- The only writer is the reference Zarr worker below, an example and not part
+  of the engine or the wheel. A chunk's fields place it within its asset's
+  source grid, but a unit carries only its own strip of each asset's
+  selection, so each unit is stored as its own arrays and the reader joins
+  them.
 - Behaviour changes outside units: inspecting a second band of an asset now
   reuses the header pages read for the first; signing in ordinary product
   preparation uses the longer retry schedule above; trace end events carry the
@@ -282,17 +335,13 @@ asset larger than the target is split into strips of whole block rows.
 
 ## Next
 
-1. Reference Zarr worker over the Python binding. It needs an output layout
-   decision first: the engine's Zarr output names one group per selection
-   (`observations/{index}`, shape of the selection window), and neither the
-   index nor the selection window is known to a worker holding one strip.
-2. Earthdata sessions in unit mode, and measuring the Ucayali HLS workload
+1. Earthdata sessions in unit mode, and measuring the Ucayali HLS workload
    on Planetary Computer as 1, 4 and 16 workers.
-3. Streaming driver: discovery pages in, units out, with per-unit budgets
+2. Streaming driver: discovery pages in, units out, with per-unit budgets
    replacing the single-process catalog caps.
-4. Persistent header-page cache keyed by `(locator, etag)` for repeat fetches
+3. Persistent header-page cache keyed by `(locator, etag)` for repeat fetches
    on one machine.
-5. Zarr and HDF5 sources.
+4. Zarr and HDF5 sources.
 
 ## Measures of success
 
