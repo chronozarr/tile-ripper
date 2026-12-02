@@ -117,7 +117,39 @@ the signing client and a signature cache that persists across units:
   and stays valid for at least five minutes more
   (`routing::UNIT_GRANT_MARGIN_SECONDS`). Otherwise the worker discards it and
   signs the object again.
-- Grants live only in the worker's memory. Units never carry one.
+- Grants live only in the worker's memory and, when the driver hands one on,
+  in a private grants file (below). Units never carry one.
+
+### Grant handoff (amended 2 December 2026)
+
+A live run on 2 December showed that Planetary Computer's signing service
+gives out about four grants per 45 to 60 seconds to one client. Sixteen
+workers that each sign for themselves needed 46 signing attempts, 30 of them
+answered 429, and finished in 107 s instead of about 5. Signing once per
+worker scales with the worker count against a limit that does not.
+
+The driver already holds a valid container grant after preparation: the
+prepared request's assets carry signed locators, which `units` strips. So:
+
+- `tile-ripper units REQUEST.json --grants NEW_PRIVATE_FILE` also writes the
+  container grants (`sr=c`) the driver holds to a new file, created with mode
+  0600; an existing path is refused. Blob grants (`sr=b`) are not written.
+  The file is JSON:
+  `{"grants": [{"host": "...", "container": "...", "query": "..."}]}`.
+- `tile-ripper run --grants PRIVATE_FILE UNIT.json|-` seeds the worker's
+  signature cache from the file before the first unit. The file must exist and
+  must not be readable or writable by group or others.
+- A seeded grant is treated exactly like one the worker fetched: it is
+  revalidated on every use and replaced by the worker's own signing when it
+  fails validation or comes within `UNIT_GRANT_MARGIN_SECONDS` of expiry.
+  A worker without `--grants` signs as before.
+- The grants file is a bearer credential. Nothing prints, logs or traces its
+  query; errors about it name the path and the field, never the value.
+- Unit files, receipts and traces still never carry a grant, so H4 of
+  `docs/fleet-evidence-gate.md` is unchanged.
+
+The Python binding does not take a grants file yet; its `Worker` signs as
+before.
 
 `acquisition::prepare_unit(&unit)` is a one-shot worker: it signs for that
 unit alone.
