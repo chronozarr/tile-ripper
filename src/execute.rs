@@ -97,6 +97,9 @@ pub struct ExecutionReport {
     pub masking_seconds: f64,
     pub remote_requests: Option<u64>,
     pub remote_bytes: Option<u64>,
+    /// Cut-independent sample fingerprint; recorded by native COG only.
+    #[serde(default)]
+    pub samples: crate::fingerprint::Samples,
 }
 /// Native output-store operations, including coordinates and metadata, excluding
 /// manifests. Counts library calls/encoded bytes, not physical device traffic.
@@ -353,5 +356,6 @@ pub(crate) fn empty_report(planning_seconds: f64) -> ExecutionReport {
         masking_seconds: 0.,
         remote_requests: None,
         remote_bytes: None,
+        samples: Default::default(),
     }
 }

@@ -114,6 +114,48 @@ fn split_units_deliver_every_pixel_of_the_unsplit_job_exactly_once() {
 }
 
 #[test]
+fn split_units_merge_to_the_samples_of_the_unsplit_job() {
+    let prepared =
+        acquisition::prepare(&request(fixture_path()), &mut LayoutCache::default()).unwrap();
+    let whole = prepared.units(units::DEFAULT_TARGET_BYTES).unwrap();
+    assert_eq!(whole.len(), 1);
+    let split = prepared.units(1).unwrap();
+    assert!(split.len() > 1);
+
+    let run = |units: &[Unit]| {
+        let mut merged = None;
+        let mut receipts = vec![];
+        for unit in units {
+            let report = prepared_unit_report(unit);
+            receipts.push(unit.receipt(&report));
+            match &mut merged {
+                None => merged = Some(report.samples),
+                Some(samples) => samples.merge(report.samples),
+            }
+        }
+        assert!(receipts.iter().all(|r| r["samples"].is_object()));
+        merged.unwrap()
+    };
+    let one = run(&whole);
+    let many = run(&split);
+    assert_eq!(one, many);
+    let counts: Vec<_> = serde_json::to_value(&many)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|a| a["count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [(EDGE * EDGE) as u64]);
+}
+fn prepared_unit_report(unit: &Unit) -> ExecutionReport {
+    acquisition::prepare_unit(&through_json(unit))
+        .unwrap()
+        .execute(|_| Ok(()))
+        .unwrap()
+}
+
+#[test]
 fn edited_or_credentialed_units_are_refused_before_any_read() {
     let prepared =
         acquisition::prepare(&request(fixture_path()), &mut LayoutCache::default()).unwrap();

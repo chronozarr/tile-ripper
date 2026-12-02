@@ -36,6 +36,7 @@ mod zarr_io;
 
 mod zarr_decode;
 
+mod fingerprint;
 mod pixels;
 pub use pixels::Pixels;
 

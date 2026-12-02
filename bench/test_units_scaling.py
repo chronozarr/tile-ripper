@@ -6,6 +6,7 @@ Run from the bench directory: python3 -m unittest
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -141,6 +142,132 @@ class FinishRunTest(TraceCase):
         result = units_scaling.finish_run({"processes": records}, 1)
         self.assertEqual(result["peak_concurrent_requests"], 2)
         self.assertIsNone(result["peak_concurrent_requests_driver"])
+
+
+def sample(count: int, checksum: str) -> dict:
+    return {"count": count, "checksum": checksum}
+
+
+class MergeSamplesTest(unittest.TestCase):
+    def test_overlapping_and_distinct_assets(self) -> None:
+        first = {"a": sample(2, "0000000000000010"), "b": sample(1, "000000000000000a")}
+        second = {
+            "a": sample(3, "0000000000000001"),
+            "c": sample(5, "00000000000000ff"),
+        }
+        self.assertEqual(
+            units_scaling.merge_samples([first, second]),
+            {
+                "a": sample(5, "0000000000000011"),
+                "b": sample(1, "000000000000000a"),
+                "c": sample(5, "00000000000000ff"),
+            },
+        )
+
+    def test_checksum_wraps_modulo_2_64(self) -> None:
+        merged = units_scaling.merge_samples(
+            [
+                {"a": sample(1, "ffffffffffffffff")},
+                {"a": sample(1, "0000000000000002")},
+            ]
+        )
+        self.assertEqual(merged, {"a": sample(2, "0000000000000001")})
+
+    def test_any_none_gives_none(self) -> None:
+        self.assertIsNone(
+            units_scaling.merge_samples([{"a": sample(1, "0000000000000001")}, None])
+        )
+
+
+def attempt(
+    request_id: int,
+    begin: float,
+    status: int,
+    byte_range: str = "bytes=100-199",
+    client: str = "native",
+    method: str = "GET",
+) -> list[dict]:
+    """A start and an end event, one second apart."""
+    start = start_event(request_id, begin, client)
+    start["range"] = byte_range
+    start["method"] = method
+    end = end_event(request_id, begin + 1.0, client)
+    end["status"] = status
+    return [start, end]
+
+
+class PayloadFinalErrorsTest(TraceCase):
+    def test_missing_file_counts_nothing(self) -> None:
+        missing = Path(self.tmp.name) / "missing.trace"
+        self.assertEqual(units_scaling.payload_final_errors([missing]), 0)
+
+    def test_retry_that_recovers_counts_zero(self) -> None:
+        events = attempt(1, 10.0, 503) + attempt(2, 20.0, 206)
+        path = self.trace("a.trace", events)
+        self.assertEqual(units_scaling.payload_final_errors([path]), 0)
+
+    def test_final_attempt_decides_regardless_of_file_order(self) -> None:
+        events = attempt(2, 20.0, 206) + attempt(1, 10.0, 503)
+        path = self.trace("a.trace", events)
+        self.assertEqual(units_scaling.payload_final_errors([path]), 0)
+
+    def test_429_twice_counts_once(self) -> None:
+        events = attempt(1, 10.0, 429) + attempt(2, 20.0, 429)
+        path = self.trace("a.trace", events)
+        self.assertEqual(units_scaling.payload_final_errors([path]), 1)
+
+    def test_two_ranges_ending_500_count_twice(self) -> None:
+        events = attempt(1, 10.0, 500, "bytes=0-99") + attempt(
+            2, 10.0, 500, "bytes=100-199"
+        )
+        path = self.trace("a.trace", events)
+        self.assertEqual(units_scaling.payload_final_errors([path]), 2)
+
+    def test_signing_request_is_not_payload(self) -> None:
+        path = self.trace("a.trace", attempt(1, 10.0, 500, client="signing"))
+        self.assertEqual(units_scaling.payload_final_errors([path]), 0)
+
+    def test_ids_repeat_across_files_without_mixing(self) -> None:
+        a = self.trace("a.trace", attempt(1, 10.0, 500))
+        b = self.trace("b.trace", attempt(1, 20.0, 206))
+        self.assertEqual(units_scaling.payload_final_errors([a, b]), 1)
+
+
+class SecretHitsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_finds_secrets_in_scanned_files_only(self) -> None:
+        (self.dir / "unit-000.json").write_text('{"href": "a.tif?sv=2024"}')
+        (self.dir / "worker-00.trace").write_text('{"note": "sig=abc"}\n')
+        (self.dir / "units.jsonl").write_text('{"sources": []}\n')
+        (self.dir / "worker-00.stderr").write_text("sig=abc\n")
+        self.assertEqual(
+            units_scaling.secret_hits(self.dir),
+            ["unit-000.json", "worker-00.trace"],
+        )
+
+    def test_query_url_without_known_key_is_a_hit(self) -> None:
+        (self.dir / "share-00.jsonl").write_text('{"u": "https://h/x.tif?q=1"}\n')
+        self.assertEqual(units_scaling.secret_hits(self.dir), ["share-00.jsonl"])
+
+    def test_base64_padding_is_not_a_hit(self) -> None:
+        (self.dir / "units.jsonl").write_text(
+            '{"pages": [{"offset": 0, "data": "AAAAse=="}, {"data": "BBsv=="}]}\n'
+        )
+        self.assertEqual(units_scaling.secret_hits(self.dir), [])
+
+
+class TrialOrderTest(unittest.TestCase):
+    def test_same_seed_gives_same_order(self) -> None:
+        names = ["a", "b", "c", "d", "e", "f"]
+        first = units_scaling.trial_order(random.Random(7), names)
+        second = units_scaling.trial_order(random.Random(7), names)
+        self.assertEqual(first, second)
+        self.assertEqual(sorted(first), names)
+        self.assertEqual(names, ["a", "b", "c", "d", "e", "f"])
 
 
 if __name__ == "__main__":

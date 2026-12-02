@@ -1,0 +1,91 @@
+[tasks.score]
+summary = "Score harness sessions against the frozen fleet evidence gate"
+role = "worker"
+depends_on = ["tasks/harness.harness"]
+prompt = """
+Orient:
+- Read `docs/fleet-evidence-gate.md` in full. Its hard gates, thresholds,
+  statistical protocol and decision rule are frozen; this task implements
+  them and must not change any number.
+- Read `bench/units_scaling.py` for the shape of `results.json`: `meta`
+  (with `started_unix_s`) and `runs` (config name to a list of run dicts).
+  Each run has `ok`, `failed_units`, `processes` (each with `label`, `trace`,
+  `stderr_tail`, `max_rss_bytes`, `http`), `http`, `http_workers`, `units`,
+  `rss`, `driver_wall_s`, `workers_wall_s`, `total_wall_s`, `samples`,
+  `payload_final_errors`, `secret_hits` and `peak_concurrent_requests`.
+- Standard library only. Do not edit any existing file. No permitted shell
+  command can check Python; do not run any shell command.
+
+Edit:
+1. Create `bench/fleet_gate.py`, runnable as
+   `python3 bench/fleet_gate.py SESSION.json [SESSION.json] --out NEW_DIR
+   [--binding-check FILE ...]`, one binding-check file per session in the
+   same order. It writes `gate.json` and `gate.txt` into `--out` (refuse an
+   existing directory) and prints `gate.txt`. Configs: `unsplit`,
+   `units-g20-w1-stream`, `units-g20-w4-stream`, `units-g20-w16-stream`;
+   "unit configs" are the last three. Medians use successful runs only.
+2. `ratio_of_medians(a, b, seed=0, resamples=10000) -> (point, low, high)`:
+   point is median(a) / median(b); the interval is the 2.5th and 97.5th
+   percentiles of median(resample of a) / median(resample of b), each
+   resampled with replacement independently, using `random.Random(seed)`.
+   `verdict(low, high, threshold)` is "pass" when high <= threshold, "fail"
+   when low > threshold, otherwise "inconclusive".
+3. Session validity: "invalid" if any run's failure text (each
+   `failed_units` entry's `error` or `stderr_tail`, and each process's
+   `stderr_tail`) contains "412"; "incomplete" if a config is missing or has
+   no successful run; otherwise "valid".
+4. Hard gates per session, each true or false over every run of the four
+   configs:
+   - H1: every successful run's `samples` is not null and equals the
+     `samples` of the first successful `unsplit` run.
+   - H2: every run is `ok`, has empty `failed_units`, and has
+     `payload_final_errors == 0`.
+   - H3: in every unit-config run, `http_workers.kinds` has zero
+     `identity_head_unconditional`, `identity_head_conditional` and
+     `header_get`.
+   - H4: every run's `secret_hits` is empty.
+5. Thresholds per session (w1, w4, w16 are the three unit configs):
+   - T1: ratio of `http_workers.kinds.tile_get` over unsplit `http.kinds.tile_get`, <= 1.15.
+   - T2: ratio of `http_workers.bytes_received` over `units.estimate_payload_bytes`, <= 1.02.
+   - T4: ratio of `http.requests` over unsplit `http.requests`, <= 1.10.
+     T1, T2 and T4 are computed for each unit config. The threshold fails if
+     any config fails, passes if all pass, else is inconclusive.
+   - T3: for every unit-config run, worker signing requests
+     (`http_workers.signing_requests`) <= workers x containers, where workers
+     is the config's worker count and containers is the number of distinct
+     `container` values in signing start events across that run's trace
+     files. Pass when every run passes, fail otherwise. No interval.
+   - T5: the largest `rss.max_per_process_bytes` over all unit-config runs
+     <= 256 MiB. Pass or fail. No interval.
+   - T6: ratio of `rss.max_per_process_bytes`, w16 over w1, <= 1.10.
+   - T7: ratio of `total_wall_s`, w1 over unsplit, <= 1.25.
+   - T8: ratio of `workers_wall_s`, w4 over w1, <= 0.60.
+   - T9: ratio of `workers_wall_s`, w16 over w4, <= 1.00.
+   - T10: the binding-check file's `pass` value; "not run" when no file.
+   Beside T8 and T9 report the median `peak_concurrent_requests` of each
+   config.
+6. Decision across sessions:
+   - "INCOMPLETE" unless exactly two sessions are given, both valid, started
+     on different local calendar days. Name the reason.
+   - "NO-GO" if any hard gate fails or T1, T2 or T7 fails in either session.
+   - "GO" if all hard gates hold and T1 to T8 and T10 pass in both sessions.
+   - "INCONCLUSIVE" otherwise, listing the thresholds that did not resolve.
+   A single session is still scored and reported, with decision INCOMPLETE.
+7. Create `bench/test_fleet_gate.py` with unittest tests built on small
+   synthetic results dicts (write trace files into a temporary directory for
+   T3): constant samples give point == low == high; the three `verdict`
+   outcomes; a 412 failure makes a session invalid; a same-day pair is
+   INCOMPLETE; a passing pair is GO; T7 failing in one session is NO-GO; a
+   secret hit is NO-GO through H4; an interval straddling a threshold gives
+   INCONCLUSIVE; a missing binding check leaves T10 "not run" and the
+   decision not GO; T3 counts distinct containers from traces.
+
+Verify:
+- Do not run any command. Read both new files and confirm each threshold
+  number matches `docs/fleet-evidence-gate.md` exactly and every test's
+  expected outcome follows from its inputs.
+"""
+commit_message = "Add a scorer for the fleet evidence gate"
+test_cmd = "python3 -m unittest discover -s bench -p test_fleet_gate.py"
+files.create = ["bench/fleet_gate.py", "bench/test_fleet_gate.py"]
+files.read = ["docs/fleet-evidence-gate.md", "bench/units_scaling.py"]

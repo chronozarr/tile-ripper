@@ -798,6 +798,7 @@ fn merge(a: &mut ExecutionReport, b: ExecutionReport) {
     add_u(&mut a.source_data_requests, b.source_data_requests);
     add_u(&mut a.source_data_bytes, b.source_data_bytes);
     a.chunks += b.chunks;
+    a.samples.merge(b.samples);
     a.decoded_bytes += b.decoded_bytes;
     a.non_nodata_pixels += b.non_nodata_pixels;
     a.source_open_seconds += b.source_open_seconds;
