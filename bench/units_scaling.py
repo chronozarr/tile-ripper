@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import statistics
 import subprocess
@@ -47,6 +48,15 @@ DEFAULT_REQUEST = ROOT / "prototype-output/hls-river-30day-20261028/request.json
 MIB = 1024 * 1024
 POLL_SECONDS = 0.01
 SECRET = re.compile(r"(sig|se|sp|sr|sv|st|skoid|sktid)=[^&\s\"']+")
+QUERY_URL = re.compile(r"https?://[^\s\"']*\?")
+CHECKSUM_MODULUS = 2**64
+SECRET_SCAN_GLOBS = (
+    "units.jsonl",
+    "unit-*.json",
+    "share-*.jsonl",
+    "worker-*.stdout",
+    "*.trace",
+)
 
 TRACE_COVERAGE = {
     "identity_head_unconditional": "traced (src/stac_workflow.rs Trace::head)",
@@ -103,6 +113,31 @@ def fail(message: str) -> None:
 
 def scrub(text: str) -> str:
     return SECRET.sub(r"\1=REDACTED", text)
+
+
+def trial_order(rng: random.Random, names: list[str]) -> list[str]:
+    """A shuffled copy of `names`; the caller's list is left in place."""
+    order = list(names)
+    rng.shuffle(order)
+    return order
+
+
+def merge_samples(maps: list[dict | None]) -> dict | None:
+    """Per asset, add counts and add checksums modulo 2**64. None if any map is."""
+    if any(m is None for m in maps):
+        return None
+    counts: dict[str, int] = {}
+    sums: dict[str, int] = {}
+    for sample_map in maps:
+        for asset, sample in sample_map.items():
+            counts[asset] = counts.get(asset, 0) + sample["count"]
+            sums[asset] = (sums.get(asset, 0) + int(sample["checksum"], 16)) % (
+                CHECKSUM_MODULUS
+            )
+    return {
+        asset: {"count": counts[asset], "checksum": f"{sums[asset]:016x}"}
+        for asset in counts
+    }
 
 
 # ---------------------------------------------------------------- processes
@@ -350,6 +385,50 @@ def peak_concurrent_requests(traces: list[Path]) -> int:
     return peak
 
 
+def payload_final_errors(traces: list[Path]) -> int:
+    """Native GET payload requests whose final attempt ended 429 or >= 500.
+
+    Attempts of one request share `(source, range)`; the attempt with the latest
+    start time is final. Ids are paired within one trace file only.
+    """
+    errors = 0
+    for path in traces:
+        if not path.exists():
+            continue
+        starts: dict[int, dict] = {}
+        statuses: dict[int, int | None] = {}
+        for line in path.read_text().splitlines():
+            event = json.loads(line)
+            if event["event"] == "start":
+                starts[event["id"]] = event
+            else:
+                statuses[event["id"]] = event["status"]
+        final: dict[tuple, tuple[float, int]] = {}
+        for request_id, event in starts.items():
+            if event.get("client", "native") != "native" or event["method"] != "GET":
+                continue
+            key = (event["source"], event["range"])
+            latest = (event["time_unix_s"], request_id)
+            if key not in final or latest > final[key]:
+                final[key] = latest
+        for _, request_id in final.values():
+            status = statuses.get(request_id)
+            if status is not None and (status == 429 or status >= 500):
+                errors += 1
+    return errors
+
+
+def secret_hits(run_dir: Path) -> list[str]:
+    """Sorted names of persisted run files that contain a secret or a URL query."""
+    hits = set()
+    for pattern in SECRET_SCAN_GLOBS:
+        for path in run_dir.glob(pattern):
+            text = path.read_text(errors="replace")
+            if SECRET.search(text) or QUERY_URL.search(text):
+                hits.add(path.name)
+    return sorted(hits)
+
+
 # ---------------------------------------------------------------- one trial
 
 
@@ -399,6 +478,7 @@ def run_unsplit(binary: Path, request: Path, run_dir: Path, env: dict) -> dict:
         "engine_source_data_requests": (complete or {}).get("source_data_requests"),
         "engine_source_data_bytes": (complete or {}).get("source_data_bytes"),
         "failed_units": [],
+        "samples": (complete or {}).get("samples") if ok else None,
     }
 
 
@@ -428,6 +508,7 @@ def run_units(
         "total_wall_s": driver_record["wall_s"],
         "units": None,
         "failed_units": [],
+        "samples": None,
     }
     if driver_record["exit_code"] != 0:
         return result
@@ -466,6 +547,9 @@ def run_units(
         engine_source_data_requests=sum(r["source_data_requests"] for r in receipts),
         engine_source_data_bytes=sum(r["source_data_bytes"] for r in receipts),
         failed_units=failed,
+        samples=None
+        if failed
+        else merge_samples([r.get("samples") for r in receipts]),
     )
     return result
 
@@ -581,6 +665,9 @@ def finish_run(result: dict, assets: int) -> dict:
     result["peak_concurrent_requests_driver"] = (
         peak_concurrent_requests([Path(driver[0]["trace"])]) if driver else None
     )
+    result["payload_final_errors"] = payload_final_errors(
+        [Path(p["trace"]) for p in result["processes"]]
+    )
     result["rss_driver_bytes"] = driver[0]["max_rss_bytes"] if driver else None
     result["rss_all_max_bytes"] = max(p["max_rss_bytes"] for p in result["processes"])
     result["cpu_s"] = sum(p["user_s"] + p["system_s"] for p in result["processes"])
@@ -595,7 +682,9 @@ def execute(
         result = run_unsplit(binary, request, run_dir, env)
     else:
         result = run_units(binary, request, config, run_dir, env)
-    return finish_run(result, assets)
+    finish_run(result, assets)
+    result["secret_hits"] = secret_hits(run_dir)
+    return result
 
 
 def run_with_retries(
@@ -696,12 +785,19 @@ def summarize(results: dict[str, list[dict]], reference: dict | None) -> list[di
         row["signing_requests"] = [r["http"]["signing_requests"] for r in runs]
         row["signing_429"] = [r["http"]["signing_429"] for r in runs]
         row["repeated_gets"] = [r["http"]["repeated_gets"] for r in runs]
+        row["payload_final_errors"] = [r["payload_final_errors"] for r in runs]
+        row["secret_hits"] = [len(r["secret_hits"]) for r in runs]
         row["failed_units"] = [len(r["failed_units"]) for r in runs]
         row["planning_retries"] = [r["earlier_failed_attempts"] for r in runs]
         if reference is not None and good:
             row["matches_unsplit_totals"] = [
                 (r["chunks"], r["decoded_bytes"])
                 == (reference["chunks"], reference["decoded_bytes"])
+                for r in good
+            ]
+            row["matches_unsplit_samples"] = [
+                r.get("samples") is not None
+                and r["samples"] == reference.get("samples")
                 for r in good
             ]
         rows.append(row)
@@ -712,7 +808,7 @@ def table(rows: list[dict]) -> str:
     head = (
         "config | units | driver s | workers s | total s | requests | peak conc | head u/c | "
         "hdr GET | tile GET | MiB recv | rss max MiB | rss sum MiB (ub) | "
-        "signing (429) | non-2xx | failed units | match"
+        "signing (429) | non-2xx | failed units | match | match smp"
     )
     lines = [head, "-" * len(head)]
 
@@ -749,6 +845,7 @@ def table(rows: list[dict]) -> str:
                     "/".join(str(n) for n in r["non_2xx"]),
                     "/".join(str(n) for n in r["failed_units"]),
                     str(r.get("matches_unsplit_totals", "-")),
+                    str(r.get("matches_unsplit_samples", "-")),
                 ]
             )
         )
@@ -837,6 +934,12 @@ def main() -> None:
         "job executions of public data",
     )
     parser.add_argument("--planning-retries", type=int, default=2)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=int(time.time()),
+        help="seed for the per-trial shuffle of configuration order",
+    )
     args = parser.parse_args()
 
     if args.tables_from:
@@ -891,10 +994,15 @@ def main() -> None:
         "planned_executions": planned,
         "configs": {n: CONFIGS[n].__dict__ for n in names},
         "trials": args.trials,
+        "seed": args.seed,
+        "trial_orders": [],
     }
+    rng = random.Random(args.seed)
     results: dict[str, list[dict]] = {n: [] for n in names}
     for trial in range(args.trials):
-        for name in names:
+        order = trial_order(rng, names)
+        meta["trial_orders"].append(order)
+        for name in order:
             print(f"trial {trial + 1}/{args.trials} {name}", flush=True)
             run = run_with_retries(
                 binary,
@@ -920,7 +1028,11 @@ def main() -> None:
     reference = None
     for run in results.get("unsplit", []):
         if run["ok"]:
-            reference = {"chunks": run["chunks"], "decoded_bytes": run["decoded_bytes"]}
+            reference = {
+                "chunks": run["chunks"],
+                "decoded_bytes": run["decoded_bytes"],
+                "samples": run["samples"],
+            }
             break
     rows = summarize(results, reference)
     meta["finished_unix_s"] = time.time()
