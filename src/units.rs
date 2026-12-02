@@ -14,6 +14,8 @@ use crate::{
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 
 pub const UNIT_VERSION: u32 = 1;
 /// Default compressed payload per unit.
@@ -203,7 +205,165 @@ fn strips(layout: &Layout, window: &Window, target: u64) -> Vec<Window> {
     out
 }
 
+/// A Planetary Computer container grant a driver hands to its workers. The
+/// query is a bearer credential: it is never printed.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub host: String,
+    pub container: String,
+    pub query: String,
+}
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("host", &self.host)
+            .field("container", &self.container)
+            .field("query", &"<redacted>")
+            .finish()
+    }
+}
+#[derive(Serialize)]
+struct GrantsRef<'a> {
+    grants: &'a [Grant],
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantsFile {
+    grants: Vec<Grant>,
+}
+
+fn is_container_grant(query: &str) -> bool {
+    let mut url = reqwest::Url::parse("https://grants.invalid/").expect("constant URL");
+    url.set_query(Some(query));
+    let is_container = url
+        .query_pairs()
+        .any(|(key, value)| key == "sr" && value == "c");
+    is_container
+}
+
+/// Write container grants to a new file readable only by its owner. An
+/// existing path is refused.
+#[cfg(unix)]
+pub fn write_grants(path: &Path, grants: &[Grant]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "{}: cannot create grants file ({e}); the path must not exist",
+                path.display()
+            )
+        })?;
+    let written = serde_json::to_vec(&GrantsRef { grants })
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| file.write_all(&bytes).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: cannot write grants file ({e})", path.display()).into());
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+pub fn write_grants(path: &Path, _grants: &[Grant]) -> Result<()> {
+    fail(&format!(
+        "{}: grants files need Unix file permissions",
+        path.display()
+    ))
+}
+
+/// Read container grants from a file that group and others cannot access.
+#[cfg(unix)]
+pub fn read_grants(path: &Path) -> Result<Vec<Grant>> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = path.display();
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("{name}: cannot read grants file ({e})"))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{name}: grants file mode {:03o} lets group or others access it; run chmod 600 on it",
+            mode & 0o777
+        )
+        .into());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("{name}: cannot read grants file ({e})"))?;
+    // serde_json can quote a rejected value, so report only where it failed.
+    let file: GrantsFile = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "{name}: invalid grants file ({:?} at line {} column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    for (index, grant) in file.grants.iter().enumerate() {
+        if !is_container_grant(&grant.query) {
+            return Err(
+                format!("{name}: grants[{index}].query is not a container grant (sr=c)").into(),
+            );
+        }
+    }
+    Ok(file.grants)
+}
+#[cfg(not(unix))]
+pub fn read_grants(path: &Path) -> Result<Vec<Grant>> {
+    fail(&format!(
+        "{}: grants files need Unix file permissions",
+        path.display()
+    ))
+}
+
 impl Prepared {
+    /// The Planetary Computer container grants (`sr=c`) this driver holds in
+    /// its bound assets, one per `(host, container)`. Blob grants are skipped.
+    pub fn unit_grants(&self) -> Result<Vec<Grant>> {
+        let (request, _, _) = self.bound()?;
+        let Source::Assets { assets } = &request.source else {
+            return fail("work units require bound assets");
+        };
+        let mut found = BTreeMap::new();
+        for asset in assets {
+            if !cog::remote(&asset.locator) {
+                continue;
+            }
+            let url = reqwest::Url::parse(&asset.locator)
+                .map_err(|_| format!("asset {} locator is not a valid URL", asset.id))?;
+            let Some(query) = url.query() else {
+                continue;
+            };
+            if !matches!(canonical(asset), Ok((_, Access::PlanetaryComputer)))
+                || !is_container_grant(query)
+            {
+                continue;
+            }
+            let (Some(host), Some(container)) = (
+                url.host_str(),
+                url.path_segments()
+                    .and_then(|mut p| p.next())
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            found
+                .entry((host.to_owned(), container.to_owned()))
+                .or_insert_with(|| query.to_owned());
+        }
+        Ok(found
+            .into_iter()
+            .map(|((host, container), query)| Grant {
+                host,
+                container,
+                query,
+            })
+            .collect())
+    }
+
     /// Split this prepared acquisition into independent work units of about
     /// `target_bytes` compressed payload each. Units never mix hosts.
     ///
@@ -574,6 +734,14 @@ impl Worker {
         Self {
             signer: Box::new(signer),
             signatures: routing::PlanetarySignatures::default(),
+        }
+    }
+    /// Cache the driver's container grants. Each is revalidated on use and
+    /// replaced by this worker's own signing when it fails or nears expiry.
+    pub fn seed(&mut self, grants: &[Grant]) {
+        for grant in grants {
+            self.signatures
+                .seed_container(&grant.host, &grant.container, &grant.query);
         }
     }
     /// The unit's request with its Planetary Computer sources signed.
@@ -1052,6 +1220,97 @@ mod tests {
         worker.sign(&planetary_unit(PC_A)).unwrap();
         worker.sign(&planetary_unit(PC_B)).unwrap();
         assert_eq!(*calls.lock().unwrap(), [PC_A]);
+    }
+
+    fn grant_for(canonical: &str, seconds: i64) -> Grant {
+        let signed = reqwest::Url::parse(&expiring(canonical, seconds)).unwrap();
+        Grant {
+            host: signed.host_str().unwrap().into(),
+            container: signed.path_segments().unwrap().next().unwrap().into(),
+            query: signed.query().unwrap().into(),
+        }
+    }
+    fn panicking_worker() -> Worker {
+        Worker::with_signer(|_| panic!("a seeded grant must not be signed again"))
+    }
+
+    #[test]
+    fn a_seeded_grant_signs_its_container_without_the_signer() {
+        let mut worker = panicking_worker();
+        worker.seed(&[grant_for(PC_A, 3600)]);
+        for locator in [PC_A, PC_B] {
+            let signed = worker.sign(&planetary_unit(locator)).unwrap();
+            let Source::Assets { assets } = &signed.source else {
+                unreachable!()
+            };
+            routing::validate_signature(locator, &assets[0].locator).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_seeded_grant_inside_the_renewal_margin_is_replaced() {
+        let (mut worker, calls) = recording_worker(3600);
+        worker.seed(&[grant_for(PC_A, routing::UNIT_GRANT_MARGIN_SECONDS - 60)]);
+        worker.sign(&planetary_unit(PC_A)).unwrap();
+        worker.sign(&planetary_unit(PC_B)).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [PC_A], "one renewal, then reused");
+    }
+
+    #[test]
+    fn a_grant_does_not_debug_print_its_query() {
+        let grant = grant_for(PC_A, 3600);
+        let shown = format!("{grant:?}");
+        assert!(!shown.contains(&grant.query) && !shown.contains("worker-signature"));
+        assert!(shown.contains("<redacted>") && shown.contains(&grant.container));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grants_files_round_trip_privately_and_refuse_unsafe_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tile-ripper-grants-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grants.json");
+        let grants = [grant_for(PC_A, 3600), grant_for(PC_OTHER_CONTAINER, 3600)];
+        write_grants(&path, &grants).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let read = read_grants(&path).unwrap();
+        assert_eq!(read.len(), 2);
+        for (read, written) in read.iter().zip(&grants) {
+            assert_eq!(
+                (&read.host, &read.container, &read.query),
+                (&written.host, &written.container, &written.query)
+            );
+        }
+
+        let error = write_grants(&path, &grants).unwrap_err().to_string();
+        assert!(error.contains("grants.json") && !error.contains("worker-signature"));
+        assert_eq!(read_grants(&path).unwrap().len(), 2, "not overwritten");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_grants(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("grants.json") && error.contains("644"),
+            "{error}"
+        );
+        assert!(!error.contains("worker-signature"));
+
+        let blob = dir.join("blob.json");
+        let blob_grant = Grant {
+            query: grants[0].query.replace("sr=c", "sr=b"),
+            ..grants[0].clone()
+        };
+        write_grants(&blob, &[blob_grant]).unwrap();
+        let error = read_grants(&blob).unwrap_err().to_string();
+        assert!(
+            error.contains("blob.json") && error.contains("sr=c"),
+            "{error}"
+        );
+        assert!(!error.contains("worker-signature"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

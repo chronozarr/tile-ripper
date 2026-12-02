@@ -1,4 +1,5 @@
 use std::io::{BufRead, Write};
+use std::path::Path;
 use tile_ripper::{
     acquisition,
     cog::LayoutCache,
@@ -6,17 +7,23 @@ use tile_ripper::{
     units, Request, Result,
 };
 
-const HELP: &str = r#"tile-ripper units REQUEST.json [--target-mib MIB]
+const HELP: &str = r#"tile-ripper units REQUEST.json [--target-mib MIB] [--grants NEW_PRIVATE_FILE]
   Prepare the request once and print independent work units, one JSON object
   per line. Each unit pins its sources by ETag and carries their TIFF headers.
   REQUEST.json is a request or a product request; a product request uses its
   credential-free route (Planetary Computer for HLS and Landsat).
   --target-mib MIB  compressed payload per unit, a positive number such as 64 or
                     0.25 (default 64)
-tile-ripper run UNIT.json
+  --grants FILE     after the units, write the Planetary Computer container
+                    grants (bearer credentials) the driver holds to a new file
+                    with mode 0600; an existing path is refused
+tile-ripper run [--grants PRIVATE_FILE] UNIT.json
+  --grants FILE     seed the worker's grants from a file written by units
+                    --grants; it must not be accessible to group or others.
+                    Seeded grants are renewed like any other
   Run the one work unit in UNIT.json and print its receipt; exit non-zero if
   it fails.
-tile-ripper run -
+tile-ripper run [--grants PRIVATE_FILE] -
   Read work units from stdin, one JSON object per line, until EOF. Run them in
   order in this process and print one JSON line per unit as it finishes: its
   receipt, or {"unit", "job", "line", "status": "failed", "error"}. A line that
@@ -37,16 +44,28 @@ pub fn units(args: &[String]) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let target = match &args[1..] {
-        [] => units::DEFAULT_TARGET_BYTES,
-        [flag, value] if flag == "--target-mib" => value
+    let (mut target_mib, mut grants) = (None, None);
+    let mut flags = args[1..].iter();
+    while let Some(flag) = flags.next() {
+        let slot = match flag.as_str() {
+            "--target-mib" => &mut target_mib,
+            "--grants" => &mut grants,
+            _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
+        };
+        match (flags.next(), slot.is_some()) {
+            (Some(value), false) => *slot = Some(value),
+            _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
+        }
+    }
+    let target = match target_mib {
+        None => units::DEFAULT_TARGET_BYTES,
+        Some(value) => value
             .parse::<f64>()
             .ok()
             .filter(|mib| mib.is_finite() && *mib > 0.0)
             .map(|mib| (mib * 1024.0 * 1024.0).round() as u64)
             .filter(|bytes| *bytes > 0)
             .ok_or_else(|| format!("--target-mib {value}: expected a positive number of MiB"))?,
-        _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
     };
     let input: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[0])?)
         .map_err(|e| format!("{}: not JSON ({e})", args[0]))?;
@@ -65,19 +84,29 @@ pub fn units(args: &[String]) -> Result<()> {
     for unit in prepared.units(target)? {
         writeln!(out, "{}", serde_json::to_string(&unit)?)?;
     }
+    if let Some(path) = grants {
+        units::write_grants(Path::new(path), &prepared.unit_grants()?)?;
+    }
     Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let [input] = args else {
-        println!("{HELP}");
-        return Ok(());
+    let (grants, input) = match args {
+        [input] => (None, input),
+        [flag, path, input] if flag == "--grants" => (Some(path), input),
+        _ => {
+            println!("{HELP}");
+            return Ok(());
+        }
     };
     if input == "--help" || input == "-h" {
         println!("{HELP}");
         return Ok(());
     }
     let mut worker = units::Worker::new();
+    if let Some(path) = grants {
+        worker.seed(&units::read_grants(Path::new(path))?);
+    }
     if input == "-" {
         return run_stream(&mut worker);
     }
