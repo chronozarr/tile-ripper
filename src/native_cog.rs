@@ -96,6 +96,9 @@ fn sample_type(l: &Layout) -> Result<SampleType> {
     }
 }
 
+/// 4 KiB TIFF header pages keyed by byte offset, as carried by a work unit.
+pub(crate) type MetadataPages = Vec<(u64, Vec<u8>)>;
+
 struct PhysicalMetadata {
     geokey_directory: Vec<u16>,
     geo_double_params: Vec<f64>,
@@ -145,6 +148,9 @@ struct SnapshotState {
     cap: usize,
     entries: Mutex<BTreeMap<String, Arc<range::Snapshot>>>,
     physical: Mutex<BTreeMap<String, PhysicalMetadata>>,
+    /// Native grid selection the planner applied to each asset, read back when
+    /// the plan is split into work units.
+    selections: Mutex<BTreeMap<String, crate::spatial::NativeSelection>>,
     #[cfg(feature = "authenticated-http")]
     sessions: BTreeMap<String, Arc<crate::authenticated_http::AuthenticatedHttp>>,
     #[cfg(feature = "authenticated-http")]
@@ -212,6 +218,15 @@ impl Snapshots {
     #[cfg(not(feature = "authenticated-http"))]
     fn session(&self, _: &Asset) -> Result<Option<range::Session>> {
         Ok(None)
+    }
+    /// True when any source is reached through an authenticated session.
+    #[cfg(feature = "authenticated-http")]
+    pub(crate) fn authenticated(&self) -> bool {
+        !self.shared.sessions.is_empty()
+    }
+    #[cfg(not(feature = "authenticated-http"))]
+    pub(crate) fn authenticated(&self) -> bool {
+        false
     }
     #[cfg(feature = "authenticated-http")]
     pub(crate) fn resolve_authenticated(
@@ -327,11 +342,39 @@ impl Snapshots {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
+    /// Install metadata pages carried by a work unit. A snapshot that does not
+    /// fit the prepared reservation is dropped and the reader fetches headers.
+    pub(crate) fn seed(&self, a: &Asset, size: u64, pages: MetadataPages) -> Result<()> {
+        let snapshot = range::Snapshot::from_pages(a, size, pages)?;
+        let mut entries = self.shared.entries.lock().unwrap();
+        let retained = entries.values().map(|s| s.bytes()).sum::<usize>();
+        if retained
+            .checked_add(snapshot.bytes())
+            .is_some_and(|n| n <= self.shared.cap)
+        {
+            entries.insert(a.id.clone(), Arc::new(snapshot));
+        } else {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    /// Object size and retained parser pages for one prepared asset, if any.
+    pub(crate) fn export(&self, a: &Asset) -> Option<(u64, MetadataPages)> {
+        let snapshot = self.get(a)?;
+        Some((
+            snapshot.size(),
+            snapshot
+                .pages()
+                .map(|(offset, page)| (offset, page.to_vec()))
+                .collect(),
+        ))
+    }
     pub(crate) fn inspect(&self, a: &Asset, band: usize) -> Result<Layout> {
+        let seeded = self.get(a);
         let (tiff, source) = open(
             a,
             0,
-            None,
+            seeded.as_deref(),
             self.shared.failed.clone(),
             self.session(a)?,
             self.reader_identity(a)?,
@@ -426,6 +469,17 @@ impl Snapshots {
             summary
         };
         summary
+    }
+    /// The most recent planning pass over an asset decides its selection.
+    pub(crate) fn record_selection(&self, id: &str, selection: crate::spatial::NativeSelection) {
+        self.shared
+            .selections
+            .lock()
+            .unwrap()
+            .insert(id.into(), selection);
+    }
+    pub(crate) fn selection(&self, id: &str) -> Option<crate::spatial::NativeSelection> {
+        self.shared.selections.lock().unwrap().get(id).copied()
     }
     pub(crate) fn describe(&self, id: &str) -> Option<serde_json::Value> {
         self.shared

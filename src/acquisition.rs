@@ -64,6 +64,25 @@ pub struct Prepared {
     output: Sink,
 }
 impl Prepared {
+    /// Bound request, plan and source state, for splitting into work units.
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn bound(&self) -> Result<(&Request, &Plan, &crate::storage::Sources)> {
+        if self.runtime_config.backend() != Some(crate::cog::Backend::Native) {
+            return fail("work units require the native COG backend; set TILE_RIPPER_COG_BACKEND=native or build without the gdal feature");
+        }
+        Ok(match self.runtime.as_ref() {
+            Runtime::Direct {
+                request,
+                plan,
+                sources,
+                ..
+            } => (request, plan, sources),
+            Runtime::Catalog(p) => {
+                let (request, sources) = p.bound();
+                (request, p.plan(), sources)
+            }
+        })
+    }
     /// Product metadata is attached only after physical inspection and profile checks.
     pub(crate) fn with_product_metadata(mut self, sources: Vec<Value>, product: Value) -> Self {
         let mut inspection = self.explain();
@@ -859,9 +878,14 @@ fn prepare_on_with_native_selection(
             // Capture relevant metadata before inspection, then add selected data keys.
             let mut versions = Versions::metadata(&request)?;
             let mut cog_identities = None;
-            if assets
-                .iter()
-                .any(|a| a.format == Format::Cog && crate::cog::remote(&a.locator))
+            // A work unit arrives with identities already pinned by its driver.
+            let pinned = prepared_sources
+                .as_ref()
+                .is_some_and(crate::storage::Sources::pinned);
+            if !pinned
+                && assets
+                    .iter()
+                    .any(|a| a.format == Format::Cog && crate::cog::remote(&a.locator))
             {
                 #[cfg(all(feature = "native-cog", feature = "authenticated-http"))]
                 if let Some(sources) = prepared_sources.as_ref() {
@@ -1004,6 +1028,54 @@ fn prepare_on_with_native_selection(
         inspection: std::sync::Arc::new(inspection),
         output: request.sink.clone(),
     })
+}
+/// Prepare one work unit with a one-shot [`crate::units::Worker`]. To run
+/// many units in one process, keep one worker and call its `prepare`, so
+/// signing grants are reused across units.
+#[cfg(feature = "native-cog")]
+pub fn prepare_unit(unit: &crate::units::Unit) -> Result<Prepared> {
+    crate::units::Worker::new().prepare(unit)
+}
+/// Prepare a validated unit against `request`, the unit's request with any
+/// signed locators in place. Identities and header pages are bound to the
+/// locator actually read, so everything here uses `request`.
+#[cfg(feature = "native-cog")]
+pub(crate) fn prepare_signed_unit(
+    unit: &crate::units::Unit,
+    request: &Request,
+) -> Result<Prepared> {
+    let prepared = (|| -> Result<Prepared> {
+        let Source::Assets { assets } = &request.source else {
+            unreachable!("validated work unit")
+        };
+        let mut sources = crate::storage::Sources::new(request)?;
+        sources.pin_cog_identities(stac_workflow::CogIdentities::pinned(
+            request,
+            &unit.sizes(),
+        )?);
+        for (asset, size, pages) in unit.metadata_pages(assets)? {
+            sources.native.seed(asset, size, pages)?;
+        }
+        let policy = crate::planner::NativeSelectionPolicy::for_unit(
+            unit.clips(),
+            unit.selections(),
+        );
+        let prepared = prepare_on_with_native_selection(
+            request,
+            &mut LayoutCache::default(),
+            Default::default(),
+            Some(sources),
+            &policy,
+        )?;
+        for selected in &prepared.plan().selected {
+            if unit.window(&selected.asset_id) != Some(&selected.window) {
+                return fail("work unit window does not match this worker's native selection; plan the unit again with the same Tile-Ripper version");
+            }
+        }
+        Ok(prepared)
+    })()
+    .map_err(|e| safe_error(request, "prepare unit", e))?;
+    Ok(prepared)
 }
 fn destination(s: &Sink) -> Result<&str> {
     match s {
@@ -1236,7 +1308,11 @@ pub(crate) fn safe_error(
             }
         }
     }
-    // Native errors sometimes contain resolved URLs not present in the input catalog request.
+    format!("{stage}: {}", scrub_urls(message)).into()
+}
+/// Replace every http(s) URL in `message` with `[source]`. Native errors
+/// sometimes contain resolved URLs not present in the input request.
+pub(crate) fn scrub_urls(mut message: String) -> String {
     for scheme in ["https://", "http://"] {
         while let Some(start) = message.find(scheme) {
             let end = message[start..]
@@ -1245,7 +1321,7 @@ pub(crate) fn safe_error(
             message.replace_range(start..end, "[source]");
         }
     }
-    format!("{stage}: {message}").into()
+    message
 }
 
 #[derive(Clone, PartialEq)]

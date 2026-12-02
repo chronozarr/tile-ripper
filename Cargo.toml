@@ -7,10 +7,17 @@ publish = false
 license = "Apache-2.0"
 description = "Inspectable native acquisition for narrow STAC/COG and scientific Zarr profiles"
 
+# The Python binding is a member so it shares this lockfile and target
+# directory; commands run here still select only this package. Vendored
+# crates and the example consumer keep their own manifests and lockfiles.
+[workspace]
+members = ["python"]
+exclude = ["vendor", "consumers"]
+
 [features]
 default = ["gdal"]
 gdal = ["dep:gdal"]
-native-cog = ["dep:tiff-reader", "dep:geotiff-core", "dep:roxmltree", "dep:geo", "dep:proj4rs"]
+native-cog = ["dep:tiff-reader", "dep:geotiff-core", "dep:roxmltree", "dep:geo", "dep:proj4rs", "dep:ring"]
 native-hdf5 = ["dep:roxmltree", "dep:hdf5-reader", "dep:geo", "dep:proj4rs", "dep:ring"]
 authenticated-http = ["reqwest/cookies", "tokio/rt-multi-thread", "tokio/time", "tokio/macros", "dep:ring"]
 experimental-output = ["zarrs/sharding", "zarrs/zstd"]

@@ -26,6 +26,50 @@ impl Snapshot {
     pub(crate) fn bytes(&self) -> usize {
         self.pages.values().map(|p| p.capacity()).sum()
     }
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    /// Parser pages in offset order, for carrying this snapshot to another process.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.pages
+            .iter()
+            .map(|(offset, page)| (*offset, page.as_slice()))
+    }
+    /// Rebuild a snapshot exported by `pages`. The pages stay bound to the
+    /// asset's locator, ETag and size; `RangeSource::open` rejects any mismatch.
+    pub(crate) fn from_pages(a: &Asset, size: u64, pages: Vec<(u64, Vec<u8>)>) -> Result<Self> {
+        let mut bound = BTreeMap::new();
+        for (offset, page) in pages {
+            let full = size.saturating_sub(offset).min(PAGE);
+            if offset % PAGE != 0 || full == 0 || page.len() as u64 != full {
+                return Err(format!(
+                    "work unit metadata page at offset {offset} for asset {} is not a whole 4 KiB page inside the {size}-byte object; plan the unit again",
+                    a.id
+                )
+                .into());
+            }
+            if bound.insert(offset, Arc::new(page)).is_some() {
+                return Err(format!(
+                    "work unit repeats metadata page {offset} for asset {}",
+                    a.id
+                )
+                .into());
+            }
+        }
+        if bound.len() * PAGE as usize > METADATA_CACHE {
+            return Err(format!(
+                "work unit metadata for asset {} exceeds the 512 KiB parser page limit",
+                a.id
+            )
+            .into());
+        }
+        Ok(Self {
+            locator: a.locator.clone(),
+            etag: a.etag.clone(),
+            size,
+            pages: bound,
+        })
+    }
 }
 
 #[derive(Default, Clone)]

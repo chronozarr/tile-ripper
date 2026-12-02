@@ -135,6 +135,37 @@ impl CogIdentities {
         }
         Ok(Self { entries })
     }
+    /// Identities carried by a work unit: the driver observed them once and
+    /// every worker range request re-checks the ETag with `If-Match`.
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn pinned(
+        core: &Request,
+        sizes: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<Self> {
+        let Source::Assets { assets } = &core.source else {
+            return fail("missing runtime asset bindings");
+        };
+        let mut entries = std::collections::BTreeMap::new();
+        for asset in assets.iter().filter(|a| crate::cog::remote(&a.locator)) {
+            let (Some(etag), Some(bytes)) = (&asset.etag, sizes.get(&asset.id)) else {
+                return fail("work unit remote asset lacks a pinned ETag or object size");
+            };
+            entries.insert(
+                asset.id.clone(),
+                CogIdentity {
+                    asset_id: asset.id.clone(),
+                    locator: asset.locator.clone(),
+                    etag: etag.clone(),
+                    bytes: *bytes,
+                },
+            );
+        }
+        Ok(Self { entries })
+    }
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn bytes(&self, asset_id: &str) -> Option<u64> {
+        self.entries.get(asset_id).map(|identity| identity.bytes)
+    }
     #[cfg(feature = "native-cog")]
     pub(crate) fn get(&self, asset: &Asset) -> Result<Option<&CogIdentity>> {
         let identity = self.entries.get(&asset.id);
@@ -250,6 +281,11 @@ impl Discovered {
     }
 }
 impl Prepared {
+    /// Bound request and source state, for splitting into work units.
+    #[cfg(feature = "native-cog")]
+    pub(crate) fn bound(&self) -> (&Request, &crate::storage::Sources) {
+        (&self.discovered.core, &self.sources)
+    }
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
