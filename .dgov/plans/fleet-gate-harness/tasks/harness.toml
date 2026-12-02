@@ -1,0 +1,75 @@
+[tasks.harness]
+summary = "Randomise trial order and record hard-gate evidence in bench/units_scaling.py"
+role = "worker"
+prompt = """
+Orient:
+- Read `bench/units_scaling.py` and `bench/test_units_scaling.py` in full.
+- Read `docs/fleet-evidence-gate.md`: the hard gates H1 to H4 and the
+  statistical protocol. This task records the evidence; a later task scores it.
+- Receipts and the unsplit `complete` event will carry a `samples` object
+  (added by another task in this plan): a map from asset id to
+  `{"count": int, "checksum": "16 lowercase hex digits"}`. Merging two maps
+  adds counts and adds checksums modulo 2**64, per asset.
+- `src/http_trace.rs` shows the trace format. A retried request appears as
+  separate start/end pairs with the same `source` and `range`.
+- Standard library only. Do not change how any existing value is computed and
+  do not rename or remove any key or column. Do not edit `src/` or `docs/`.
+- No permitted shell command can check Python. Do not run any shell command.
+  Settlement runs the tests.
+
+Edit:
+1. Trial order. Add `--seed` (int; default `int(time.time())`). Build one
+   `random.Random(seed)`; at the start of each trial, shuffle a copy of the
+   config names with it and run them in that order. Record `seed` and
+   `trial_orders` (list of lists of names, one per trial) in `meta`.
+2. Samples (H1). Add `merge_samples(maps: list[dict | None]) -> dict | None`:
+   returns `None` if any map is `None`, otherwise the merged map with
+   checksums written back as 16-digit lowercase hex. In `run_unsplit`, set
+   `result["samples"]` to the `complete` event's `observed.get("samples")`
+   (`None` when absent or when the run failed). In `run_units`, set
+   `result["samples"]` to `merge_samples` over the complete receipts'
+   `samples` (`.get`, so a missing key gives `None`), or `None` when the run
+   failed. Add `samples` to the `reference` built in `main`. In `summarize`,
+   add `matches_unsplit_samples`: for each successful run, `True` only when
+   the run's `samples` is not `None` and equals the reference's `samples`.
+3. Final payload status (H2). Add
+   `payload_final_errors(traces: list[Path]) -> int`. Within each trace file,
+   pair start and end events by `id`; consider native-client GET requests
+   only; group them by `(source, range)`; take the attempt with the latest
+   start time; count groups whose final status is 429 or at least 500. A
+   missing file counts nothing. In `finish_run`, set
+   `result["payload_final_errors"]` over every process's trace, and add the
+   per-run list to each `summarize` row.
+4. Secret scan (H4). Add `secret_hits(run_dir: Path) -> list[str]`: scan, in
+   `run_dir`, `units.jsonl`, `unit-*.json`, `share-*.jsonl`, `worker-*.stdout`
+   and `*.trace`; return the sorted file names whose text matches `SECRET` or
+   the pattern `https?://[^\\s"']*\\?`. In `execute`, after `finish_run`, set
+   `result["secret_hits"] = secret_hits(run_dir)`. Add the per-run count list
+   to each `summarize` row.
+5. Add a `match smp` column to `table`, after `match`, showing the
+   `matches_unsplit_samples` list or `-`.
+6. Add unittest tests to `bench/test_units_scaling.py`, standard library only:
+   - `merge_samples`: two maps with overlapping and distinct assets; a
+     checksum overflow wraps modulo 2**64 (for example `ffffffffffffffff`
+     plus `0000000000000002` gives `0000000000000001`); any `None` gives `None`.
+   - `payload_final_errors`: a request that got 503 then 206 counts 0; one
+     that got 429 twice counts 1; two different ranges each ending 500 count
+     2; a signing request ending 500 counts 0; ids repeat across two files
+     without mixing.
+   - `secret_hits`: a unit file with `?sv=2024` and a trace with `sig=abc`
+     are found; a clean `units.jsonl` and a `.stderr` file containing `sig=`
+     are not.
+   - shuffling: with a fixed seed, two calls that build `random.Random(seed)`
+     and shuffle the same list give the same order. Test this through
+     whatever small function you added for step 1, not by running `main`.
+
+Verify:
+- Do not run any command. Read both files again and confirm: each new
+  `summarize` key is filled for every config, `table` header and row cell
+  counts still match, and every expected number in the tests follows from
+  the events the test writes.
+"""
+commit_message = "Record hard-gate evidence and randomise trial order"
+test_cmd = "python3 -m unittest discover -s bench -p test_units_scaling.py"
+files.edit = ["bench/units_scaling.py", "bench/test_units_scaling.py"]
+files.read = ["docs/fleet-evidence-gate.md", "src/http_trace.rs"]
