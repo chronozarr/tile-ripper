@@ -42,7 +42,10 @@ def end_event(request_id: int, time_s: float, client: str = "native") -> dict:
 def request(
     request_id: int, begin: float, finish: float, client: str = "native"
 ) -> list[dict]:
-    return [start_event(request_id, begin, client), end_event(request_id, finish, client)]
+    return [
+        start_event(request_id, begin, client),
+        end_event(request_id, finish, client),
+    ]
 
 
 class TraceCase(unittest.TestCase):
