@@ -232,12 +232,17 @@ decision to the governor.
   `cargo test --locked --no-default-features --features native-cog,native-hdf5,authenticated-http --all-targets -- --test-threads=1`
   The test and lint commands in `.dgov/project.toml` use the same feature set,
   so `dgov preflight` and settlement run this gate.
-- Merge gate, before anything merges to main: the repo's validation
-  entrypoint.
-  `python3 scripts/validate.py --toolchain 1.92.0 --output <new directory>`
-  It checks formatting, Clippy, the seven feature builds, both vendored test
-  suites and the standalone consumer, and needs system GDAL. See
-  `docs/consolidation/validation.md`.
+- Merge gate, before anything merges to main: every job of the "Rust engine"
+  workflow (`.github/workflows/rust.yml`) passes on the pull request's head
+  commit. It checks formatting, Clippy with all features, the seven feature
+  builds on Rust 1.92.0 and five of them on 1.91.0, the three vendored test
+  suites and the standalone consumer.
+- The workflow runs only when a pull request changes a path it watches. A pull
+  request that changes none of them has no merge gate to pass.
+- The "Documentation build" workflow is not part of the merge gate.
+- `scripts/validate.py` is not a gate. It stops at a source-hash receipt from
+  the Wave 4 qualification of 25 October 2026, which `main` no longer matches,
+  before it runs any build.
 - A green checkpoint gate is not a green merge gate. Do not report one as the
   other.
 
