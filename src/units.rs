@@ -531,6 +531,7 @@ impl Unit {
             "decoded_bytes": report.decoded_bytes,
             "source_data_requests": report.source_data_requests,
             "source_data_bytes": report.source_data_bytes,
+            "samples": report.samples,
             "etags": assets.iter().map(|a| (a.id.clone(), a.etag.clone())).collect::<BTreeMap<_, _>>(),
         })
     }

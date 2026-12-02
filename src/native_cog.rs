@@ -1380,6 +1380,7 @@ impl SelectedReader {
         report.non_nodata_pixels += (0..values.len())
             .filter(|i| values.valid(*i, self.layout.nodata))
             .count();
+        report.samples.add(&self.asset.id, window, &values)?;
         let c = Chunk {
             node_id: node.id,
             asset_id: self.asset.id.clone(),
