@@ -48,6 +48,11 @@ DEFAULT_REQUEST = ROOT / "prototype-output/hls-river-30day-20261028/request.json
 MIB = 1024 * 1024
 POLL_SECONDS = 0.01
 SECRET = re.compile(r"(sig|se|sp|sr|sv|st|skoid|sktid)=[^&\s\"']+")
+# A SAS key counts only where a query parameter or a quoted value starts, so
+# base64 header pages ending in "se==" are not reported.
+SAS_PARAMETER = re.compile(
+    r"(?:^|[?&\s\"'])(?:sig|se|sp|sr|sv|st|skoid|sktid)=[^&\s\"']+"
+)
 QUERY_URL = re.compile(r"https?://[^\s\"']*\?")
 CHECKSUM_MODULUS = 2**64
 SECRET_SCAN_GLOBS = (
@@ -424,7 +429,7 @@ def secret_hits(run_dir: Path) -> list[str]:
     for pattern in SECRET_SCAN_GLOBS:
         for path in run_dir.glob(pattern):
             text = path.read_text(errors="replace")
-            if SECRET.search(text) or QUERY_URL.search(text):
+            if SAS_PARAMETER.search(text) or QUERY_URL.search(text):
                 hits.add(path.name)
     return sorted(hits)
 
@@ -547,9 +552,7 @@ def run_units(
         engine_source_data_requests=sum(r["source_data_requests"] for r in receipts),
         engine_source_data_bytes=sum(r["source_data_bytes"] for r in receipts),
         failed_units=failed,
-        samples=None
-        if failed
-        else merge_samples([r.get("samples") for r in receipts]),
+        samples=None if failed else merge_samples([r.get("samples") for r in receipts]),
     )
     return result
 

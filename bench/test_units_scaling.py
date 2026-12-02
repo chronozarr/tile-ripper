@@ -151,7 +151,10 @@ def sample(count: int, checksum: str) -> dict:
 class MergeSamplesTest(unittest.TestCase):
     def test_overlapping_and_distinct_assets(self) -> None:
         first = {"a": sample(2, "0000000000000010"), "b": sample(1, "000000000000000a")}
-        second = {"a": sample(3, "0000000000000001"), "c": sample(5, "00000000000000ff")}
+        second = {
+            "a": sample(3, "0000000000000001"),
+            "c": sample(5, "00000000000000ff"),
+        }
         self.assertEqual(
             units_scaling.merge_samples([first, second]),
             {
@@ -249,6 +252,12 @@ class SecretHitsTest(unittest.TestCase):
     def test_query_url_without_known_key_is_a_hit(self) -> None:
         (self.dir / "share-00.jsonl").write_text('{"u": "https://h/x.tif?q=1"}\n')
         self.assertEqual(units_scaling.secret_hits(self.dir), ["share-00.jsonl"])
+
+    def test_base64_padding_is_not_a_hit(self) -> None:
+        (self.dir / "units.jsonl").write_text(
+            '{"pages": [{"offset": 0, "data": "AAAAse=="}, {"data": "BBsv=="}]}\n'
+        )
+        self.assertEqual(units_scaling.secret_hits(self.dir), [])
 
 
 class TrialOrderTest(unittest.TestCase):
