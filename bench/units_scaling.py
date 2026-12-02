@@ -11,7 +11,9 @@ observations from the earlier river benchmark) on Planetary Computer:
               (mode "stream", config names ending in -stream).
 
 Every process has its own HTTP trace file. Peak RSS and CPU times come from
-wait4 rusage. Trials are interleaved across configurations.
+wait4 rusage. Peak concurrent requests are counted from the start and end
+events of the per-process HTTP traces. Trials are interleaved across
+configurations.
 
 What the HTTP trace (TILE_RIPPER_HTTP_TRACE) covers is stated in
 `TRACE_COVERAGE` and written into the results file. Planetary Computer signing
@@ -317,6 +319,37 @@ def rss_concurrency(records: list[dict]) -> dict:
     }
 
 
+def peak_concurrent_requests(traces: list[Path]) -> int:
+    """Largest number of requests in flight at one instant across all traces.
+
+    A request is in flight from its start event to its end event. At equal
+    times the end is applied first. A start with no end stays in flight.
+    Request ids are unique within one trace file only.
+    """
+    edges: list[tuple[float, int]] = []
+    for path in traces:
+        if not path.exists():
+            continue
+        ends: dict[int, float] = {}
+        starts: dict[int, float] = {}
+        for line in path.read_text().splitlines():
+            event = json.loads(line)
+            if event["event"] == "start":
+                starts[event["id"]] = event["time_unix_s"]
+            else:
+                ends[event["id"]] = event["time_unix_s"]
+        for request_id, time_s in starts.items():
+            edges.append((time_s, 1))
+            if request_id in ends:
+                edges.append((ends[request_id], 0))
+    edges.sort()
+    alive = peak = 0
+    for _, is_start in edges:
+        alive += 1 if is_start else -1
+        peak = max(peak, alive)
+    return peak
+
+
 # ---------------------------------------------------------------- one trial
 
 
@@ -542,6 +575,12 @@ def finish_run(result: dict, assets: int) -> dict:
     result["http_driver"] = merge_http(driver) if driver else None
     result["http_workers"] = merge_http(workers) if workers else None
     result["rss"] = rss_concurrency(workers or result["processes"])
+    result["peak_concurrent_requests"] = peak_concurrent_requests(
+        [Path(p["trace"]) for p in workers or result["processes"]]
+    )
+    result["peak_concurrent_requests_driver"] = (
+        peak_concurrent_requests([Path(driver[0]["trace"])]) if driver else None
+    )
     result["rss_driver_bytes"] = driver[0]["max_rss_bytes"] if driver else None
     result["rss_all_max_bytes"] = max(p["max_rss_bytes"] for p in result["processes"])
     result["cpu_s"] = sum(p["user_s"] + p["system_s"] for p in result["processes"])
@@ -628,6 +667,13 @@ def summarize(results: dict[str, list[dict]], reference: dict | None) -> list[di
             "median": med([r["http"]["requests"] for r in good]),
             "raw": [r["http"]["requests"] for r in good],
         }
+        row["peak_concurrent_requests"] = {
+            "median": med([r["peak_concurrent_requests"] for r in good]),
+            "raw": [r["peak_concurrent_requests"] for r in good],
+        }
+        row["peak_concurrent_requests_driver"] = [
+            r["peak_concurrent_requests_driver"] for r in runs
+        ]
         kinds = sorted({k for r in good for k in r["http"]["kinds"]})
         row["kinds_median"] = {
             k: med([r["http"]["kinds"].get(k, 0) for r in good]) for k in kinds
@@ -664,7 +710,7 @@ def summarize(results: dict[str, list[dict]], reference: dict | None) -> list[di
 
 def table(rows: list[dict]) -> str:
     head = (
-        "config | units | driver s | workers s | total s | requests | head u/c | "
+        "config | units | driver s | workers s | total s | requests | peak conc | head u/c | "
         "hdr GET | tile GET | MiB recv | rss max MiB | rss sum MiB (ub) | "
         "signing (429) | non-2xx | failed units | match"
     )
@@ -684,6 +730,7 @@ def table(rows: list[dict]) -> str:
                     f(r["workers_wall_s"]["median"]),
                     f(r["total_wall_s"]["median"]),
                     f(r["requests"]["median"], 0),
+                    f(r["peak_concurrent_requests"]["median"], 0),
                     f"{k.get('identity_head_unconditional', 0):.0f}/"
                     f"{k.get('identity_head_conditional', 0):.0f}",
                     f(k.get("header_get", 0), 0),
@@ -712,7 +759,7 @@ def per_run_table(results: dict[str, list[dict]]) -> str:
     """Every run, failed ones included. Medians in `table` use successes only."""
     head = (
         "config | trial | ok | units | driver s | workers s | total s | requests | "
-        "tile GET | signing | MiB recv | failed units (signing 429) | retries | "
+        "peak conc | tile GET | signing | MiB recv | failed units (signing 429) | retries | "
         "worker wall s median | start->first request s median (workers)"
     )
     lines = [head, "-" * len(head)]
@@ -741,6 +788,7 @@ def per_run_table(results: dict[str, list[dict]]) -> str:
                         f"{r['workers_wall_s']:.1f}",
                         f"{r['total_wall_s']:.1f}",
                         str(r["http"]["requests"]),
+                        str(r["peak_concurrent_requests"]),
                         str(r["http"]["kinds"].get("tile_get", 0)),
                         str(r["http"]["signing_requests"]),
                         f"{r['http']['bytes_received'] / MIB:.2f}",
