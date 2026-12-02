@@ -39,8 +39,9 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,7 @@ class Config:
     target_mib: float | None  # None: unsplit
     workers: int
     mode: str = "process"  # "process": one process per unit; "stream": run -
+    grants: Path | None = None  # handed to every worker; set per run
 
 
 def build_configs() -> dict[str, Config]:
@@ -484,6 +486,7 @@ def run_unsplit(binary: Path, request: Path, run_dir: Path, env: dict) -> dict:
         "engine_source_data_bytes": (complete or {}).get("source_data_bytes"),
         "failed_units": [],
         "samples": (complete or {}).get("samples") if ok else None,
+        "grants_handoff": False,
     }
 
 
@@ -494,10 +497,37 @@ def run_units(
     run_dir: Path,
     env: dict,
 ) -> dict:
+    """Driver, then workers. The driver hands its container grants to the
+    workers in a private file outside `run_dir`, removed on every path out."""
+    grants_dir = Path(tempfile.mkdtemp(prefix="tile-ripper-grants-"))
+    grants = grants_dir / "grants.json"
+    try:
+        return run_units_with_grants(binary, request, config, run_dir, env, grants)
+    finally:
+        grants.unlink(missing_ok=True)
+        grants_dir.rmdir()
+
+
+def run_units_with_grants(
+    binary: Path,
+    request: Path,
+    config: Config,
+    run_dir: Path,
+    env: dict,
+    grants: Path,
+) -> dict:
     assert config.target_mib is not None
     driver = Proc(
         "units",
-        [str(binary), "units", str(request), "--target-mib", str(config.target_mib)],
+        [
+            str(binary),
+            "units",
+            str(request),
+            "--target-mib",
+            str(config.target_mib),
+            "--grants",
+            str(grants),
+        ],
         run_dir / "driver.trace",
         run_dir / "units.jsonl",
         run_dir / "driver.stderr",
@@ -514,9 +544,12 @@ def run_units(
         "units": None,
         "failed_units": [],
         "samples": None,
+        "grants_handoff": False,
     }
     if driver_record["exit_code"] != 0:
         return result
+    handed_off = grants if grants.exists() else None
+    result["grants_handoff"] = handed_off is not None
     units = [
         json.loads(ln) for ln in driver.stdout.read_text().splitlines() if ln.strip()
     ]
@@ -524,13 +557,14 @@ def run_units(
         result["failed_stage"] = "driver produced no units"
         return result
     began = time.perf_counter()
+    worker_config = replace(config, grants=handed_off)
     if config.mode == "stream":
         records, receipts, failed = run_stream_workers(
-            binary, units, config, run_dir, env
+            binary, units, worker_config, run_dir, env
         )
     else:
         records, receipts, failed = run_unit_processes(
-            binary, units, config, run_dir, env
+            binary, units, worker_config, run_dir, env
         )
     workers_wall = time.perf_counter() - began
     result.update(
@@ -557,6 +591,10 @@ def run_units(
     return result
 
 
+def grants_args(grants: Path | None) -> list[str]:
+    return [] if grants is None else ["--grants", str(grants)]
+
+
 def run_unit_processes(
     binary: Path, units: list[dict], config: Config, run_dir: Path, env: dict
 ) -> tuple[list[dict], list[dict], list[dict]]:
@@ -568,7 +606,7 @@ def run_unit_processes(
         procs.append(
             Proc(
                 f"run-{index:03d}",
-                [str(binary), "run", str(unit_path)],
+                [str(binary), "run", *grants_args(config.grants), str(unit_path)],
                 run_dir / f"worker-{index:03d}.trace",
                 run_dir / f"worker-{index:03d}.stdout",
                 run_dir / f"worker-{index:03d}.stderr",
@@ -608,7 +646,7 @@ def run_stream_workers(
         procs.append(
             Proc(
                 f"worker-{k:02d}",
-                [str(binary), "run", "-"],
+                [str(binary), "run", *grants_args(config.grants), "-"],
                 run_dir / f"worker-{k:02d}.trace",
                 run_dir / f"worker-{k:02d}.stdout",
                 run_dir / f"worker-{k:02d}.stderr",
@@ -791,6 +829,7 @@ def summarize(results: dict[str, list[dict]], reference: dict | None) -> list[di
         row["payload_final_errors"] = [r["payload_final_errors"] for r in runs]
         row["secret_hits"] = [len(r["secret_hits"]) for r in runs]
         row["failed_units"] = [len(r["failed_units"]) for r in runs]
+        row["grants_handoff"] = [r["grants_handoff"] for r in runs]
         row["planning_retries"] = [r["earlier_failed_attempts"] for r in runs]
         if reference is not None and good:
             row["matches_unsplit_totals"] = [
@@ -913,6 +952,17 @@ def count_assets(request: Path) -> int:
     return sum(len(o["assets"]) for o in observations)
 
 
+def process_env(base: dict[str, str], http_workers: int) -> dict[str, str]:
+    """The environment every process gets: native COG reads and the HTTP
+    concurrency setting, the same for every configuration."""
+    return {
+        **base,
+        "TILE_RIPPER_COG_BACKEND": "native",
+        "TILE_RIPPER_WORKERS": str(http_workers),
+        "TILE_RIPPER_PER_HOST": str(http_workers),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", type=Path)
@@ -937,6 +987,12 @@ def main() -> None:
         "job executions of public data",
     )
     parser.add_argument("--planning-retries", type=int, default=2)
+    parser.add_argument(
+        "--http-workers",
+        type=int,
+        default=16,
+        help="TILE_RIPPER_WORKERS and TILE_RIPPER_PER_HOST for every process",
+    )
     parser.add_argument(
         "--seed",
         type=int,
@@ -973,7 +1029,7 @@ def main() -> None:
         )
     assets = count_assets(request)
     args.out.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "TILE_RIPPER_COG_BACKEND": "native"}
+    env = process_env(dict(os.environ), args.http_workers)
 
     meta = {
         "started_unix_s": time.time(),
@@ -988,6 +1044,7 @@ def main() -> None:
         "request": str(request),
         "request_sha256": hashlib.sha256(request.read_bytes()).hexdigest(),
         "assets": assets,
+        "http_workers": args.http_workers,
         "platform": platform.platform(),
         "cpu_count": os.cpu_count(),
         "python": sys.version.split()[0],
