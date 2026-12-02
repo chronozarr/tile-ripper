@@ -151,9 +151,7 @@ def hard_gates(data: dict) -> dict[str, bool]:
             if r["ok"]
         ),
         "H2": all(
-            r["ok"]
-            and not r["failed_units"]
-            and r["payload_final_errors"] == 0
+            r["ok"] and not r["failed_units"] and r["payload_final_errors"] == 0
             for r in gated
         ),
         "H3": all(
@@ -340,7 +338,9 @@ def decide(sessions: list[dict]) -> dict:
         )
     failed = []
     for index, session in enumerate(sessions, 1):
-        failed += [f"session {index} {g}" for g, ok in session["gates"].items() if not ok]
+        failed += [
+            f"session {index} {g}" for g, ok in session["gates"].items() if not ok
+        ]
         failed += [
             f"session {index} {t}"
             for t in NO_GO_THRESHOLDS
@@ -423,7 +423,9 @@ def render(sessions: list[dict], decision: dict) -> str:
             lines.append(f"  {name}: {t['ok']}/{t['runs']} ok; " + "; ".join(parts))
         lines.append(
             "  hard gates: "
-            + ", ".join(f"{g} {'ok' if ok else 'FAIL'}" for g, ok in session["gates"].items())
+            + ", ".join(
+                f"{g} {'ok' if ok else 'FAIL'}" for g, ok in session["gates"].items()
+            )
         )
         for tid, entry in session["thresholds"].items():
             lines.append(
