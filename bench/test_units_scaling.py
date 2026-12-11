@@ -6,6 +6,7 @@ Run from the bench directory: python3 -m unittest
 from __future__ import annotations
 
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -268,6 +269,102 @@ class TrialOrderTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(sorted(first), names)
         self.assertEqual(names, ["a", "b", "c", "d", "e", "f"])
+
+
+FAKE_BINARY = """#!/usr/bin/env python3
+import json, os, sys
+
+RECORD = {record!r}
+FAIL_UNITS = {fail_units!r}
+argv = sys.argv[1:]
+with open(RECORD, "a") as f:
+    f.write(json.dumps(argv) + "\\n")
+grants = argv[argv.index("--grants") + 1] if "--grants" in argv else None
+if argv[0] == "units":
+    with open(grants, "w") as f:
+        f.write('{{"grants": []}}')
+    if FAIL_UNITS:
+        sys.exit(1)
+    for unit in ("u0", "u1"):
+        print(json.dumps({{"id": unit, "sources": [{{}}],
+                          "estimate": {{"payload_bytes": 1, "tiles": 1}}}}))
+    sys.exit(0)
+if grants is None or not os.path.exists(grants):
+    sys.exit(3)
+for line in sys.stdin:
+    if line.strip():
+        print(json.dumps({{"status": "complete", "unit": json.loads(line)["id"],
+                          "chunks": 1, "decoded_bytes": 2,
+                          "source_data_requests": 1, "source_data_bytes": 1,
+                          "samples": {{}}}}), flush=True)
+"""
+
+
+class RunUnitsGrantsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.record = self.dir / "argv.jsonl"
+        self.config = units_scaling.Config("fake-stream", 1.0, 2, "stream")
+
+    def fake(self, fail_units: bool) -> Path:
+        binary = self.dir / "fake-tile-ripper"
+        binary.write_text(
+            FAKE_BINARY.format(record=str(self.record), fail_units=fail_units)
+        )
+        binary.chmod(0o755)
+        return binary
+
+    def call(self, binary: Path) -> dict:
+        run_dir = self.dir / "run"
+        run_dir.mkdir()
+        request = self.dir / "request.json"
+        request.write_text("{}")
+        result = units_scaling.run_units(
+            binary, request, self.config, run_dir, dict(os.environ)
+        )
+        self.run_dir = run_dir
+        return result
+
+    def invocations(self) -> list[list[str]]:
+        return [json.loads(ln) for ln in self.record.read_text().splitlines()]
+
+    def grants_path(self) -> Path:
+        driver = next(a for a in self.invocations() if a[0] == "units")
+        return Path(driver[driver.index("--grants") + 1])
+
+    def test_workers_receive_grants_and_nothing_outlives_the_run(self) -> None:
+        result = self.call(self.fake(fail_units=False))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["grants_handoff"])
+        workers = [a for a in self.invocations() if a[0] == "run"]
+        self.assertEqual(len(workers), 2)
+        grants = self.grants_path()
+        for argv in workers:
+            self.assertEqual(argv, ["run", "--grants", str(grants), "-"])
+        self.assertFalse(grants.exists())
+        self.assertFalse(grants.parent.exists())
+        self.assertNotIn(self.run_dir, grants.parents)
+
+    def test_driver_failure_still_removes_grants(self) -> None:
+        result = self.call(self.fake(fail_units=True))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed_stage"], "driver")
+        self.assertFalse(result["grants_handoff"])
+        self.assertEqual([a[0] for a in self.invocations()], ["units"])
+        grants = self.grants_path()
+        self.assertFalse(grants.exists())
+        self.assertFalse(grants.parent.exists())
+
+
+class ProcessEnvTest(unittest.TestCase):
+    def test_sets_both_concurrency_variables(self) -> None:
+        env = units_scaling.process_env({"PATH": "/bin"}, 7)
+        self.assertEqual(env["TILE_RIPPER_WORKERS"], "7")
+        self.assertEqual(env["TILE_RIPPER_PER_HOST"], "7")
+        self.assertEqual(env["TILE_RIPPER_COG_BACKEND"], "native")
+        self.assertEqual(env["PATH"], "/bin")
 
 
 if __name__ == "__main__":

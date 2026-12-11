@@ -158,3 +158,30 @@ time.
   result, goal 2 is tested against worker count only, and goal 3 is tested on
   a job where fixed costs dominate. A GO from this gate does not show that
   memory is independent of job size or that scaling holds on larger jobs.
+
+## Amendments
+
+Recorded after the thresholds were frozen. No threshold, configuration,
+protocol step or decision rule above changes.
+
+### 2 December 2026
+
+- An unscored smoke run, one trial of each of the four configurations, ran on
+  2 December 2026 (`prototype-output/fleet-smoke-20261202`, gitignored). It
+  was a check that the harness, receipts and scorer work on live data. It is
+  not a session and is not scored. The changes below were made after seeing
+  it, and the final report must say so.
+- The harness now computes peak concurrent requests.
+- Correction: `tile-ripper run` does have a concurrency setting. Every process
+  reads `TILE_RIPPER_WORKERS` (default: CPU count, at most 2) and
+  `TILE_RIPPER_PER_HOST` (default 4). In the smoke run `unsplit` therefore ran
+  with at most 2 requests in flight and took 18.9 s, against 5.1 s in October
+  at 16. From this amendment every process in a session, `unsplit`, driver
+  and workers alike, runs with both set to 16, the October setting. Total
+  concurrency still grows with the worker count and is still recorded, not
+  controlled.
+- In the smoke run the Planetary Computer signing service throttled sixteen
+  self-signing workers (46 signing attempts, 30 answered 429, 107 s of worker
+  wall time). ADR 0005 is amended so the driver hands its container grant to
+  workers in a private file (ADR 0005, "Grant handoff"). Sessions run with
+  that handoff. T3 is unchanged and still counts every signing attempt.

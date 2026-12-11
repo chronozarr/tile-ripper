@@ -1,0 +1,71 @@
+[tasks.grants]
+summary = "Write the driver's container grants to a private file and seed workers from it"
+role = "worker"
+prompt = """
+Orient:
+- Read the section "Grant handoff (amended 2 December 2026)" in
+  `docs/0005-fleet-work-units.md`. It is the specification for this task.
+- Read `src/units.rs`: `canonical`, `impl Prepared { fn units }`, `Worker`
+  (`new`, `with_signer`, `sign`, `prepare`) and the tests module, especially
+  `recording_worker`, `planetary_unit`, `expiring`, the `PC_*` constants and
+  `a_worker_signs_again_when_its_cached_grant_nears_expiry`.
+- Read `src/products/routing.rs`: `validate_signature`,
+  `UNIT_GRANT_MARGIN_SECONDS`, `PlanetarySignatures` and `sign_admitted`.
+  A container grant is cached under `(host, container)` as the bare query.
+- Read `src/cli/units.rs` for argument parsing and help text.
+- Do not change how a worker without a grants file behaves. Do not touch the
+  Python binding (`python/`). Never print, log, trace or put in an error
+  message the query of a grant.
+
+Edit:
+1. In `src/units.rs`, add a public `Grant` with `host`, `container` and
+   `query` (all `String`) that serialises to and from the JSON in the ADR.
+   Implement `Debug` by hand so the query prints as `"<redacted>"`.
+2. Add `pub fn write_grants(path: &Path, grants: &[Grant]) -> Result<()>`:
+   create the file with `create_new` and Unix mode 0o600 (use
+   `std::os::unix::fs::OpenOptionsExt`), refusing an existing path, and
+   write `{"grants": [...]}`. Add
+   `pub fn read_grants(path: &Path) -> Result<Vec<Grant>>`: refuse a path
+   whose mode allows any group or other access (`mode & 0o077 != 0`), and a
+   grant whose query is not a container grant (`sr=c`). Errors name the path
+   and the problem, never a query. Both functions are `#[cfg(unix)]`; on
+   other platforms return an error saying grants files need Unix.
+3. Add `impl Prepared { pub fn unit_grants(&self) -> Result<Vec<Grant>> }`:
+   from the bound request's assets, take each remote locator that has a
+   query and is accepted by `canonical` as Planetary Computer, and collect
+   one `Grant` per `(host, container)` whose query has `sr=c`, deduplicated.
+4. In `src/products/routing.rs`, add
+   `PlanetarySignatures::seed_container(&mut self, host: &str, container: &str, query: &str)`
+   that inserts into `containers`. Add `pub fn seed(&mut self, grants: &[Grant])`
+   on `units::Worker` that calls it for each grant. A seeded grant then goes
+   through the existing revalidation and renewal in `sign_admitted`; do not
+   add a second path.
+5. In `src/cli/units.rs`:
+   - `units REQUEST.json [--target-mib MIB] [--grants NEW_PRIVATE_FILE]`,
+     flags in any order, each at most once. With `--grants`, after printing
+     the units, call `unit_grants` and `write_grants`.
+   - `run [--grants PRIVATE_FILE] UNIT.json|-`. With `--grants`, call
+     `read_grants` and `Worker::seed` before the first unit.
+   - Update `HELP` to describe both flags in one or two lines each.
+6. Tests in the `src/units.rs` tests module:
+   - a worker seeded with a container grant valid for an hour signs units
+     in that container without calling its signer (use a signer that panics);
+   - a seeded grant inside the renewal margin is replaced by one signing call;
+   - `format!("{:?}", grant)` does not contain the query;
+   - `write_grants` then `read_grants` round-trips; the file's mode is 0o600;
+     a second `write_grants` to the same path fails; `read_grants` refuses a
+     file chmod-ed to 0o644 and a grant without `sr=c`.
+   Use a fresh directory under `std::env::temp_dir()` named with the process
+   id for files, and remove it at the end of each test.
+
+Verify:
+- `cargo fmt --check`
+- `cargo clippy --locked --no-default-features --features native-cog,native-hdf5,authenticated-http --all-targets -- -D warnings`
+- `cargo test --locked --no-default-features --features native-cog --lib units -- --test-threads=1`
+- `cargo test --locked --no-default-features --features native-cog --test units -- --test-threads=1`
+"""
+commit_message = "Hand the driver's container grants to unit workers"
+sop_mapping = ["error-handling", "testing"]
+test_cmd = "cargo test --locked --no-default-features --features native-cog --lib units -- --test-threads=1"
+files.edit = ["src/units.rs", "src/products/routing.rs", "src/cli/units.rs"]
+files.read = ["docs/0005-fleet-work-units.md", "src/acquisition.rs", "tests/units.rs"]
