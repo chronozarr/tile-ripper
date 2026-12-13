@@ -401,6 +401,12 @@ impl PlanetarySignatures {
     pub(crate) fn containers_mut(&mut self) -> &mut BTreeMap<(String, String), String> {
         &mut self.containers
     }
+    /// Cache a container grant handed over by a driver. It is revalidated and
+    /// renewed by `sign_admitted` like a grant this cache fetched itself.
+    pub(crate) fn seed_container(&mut self, host: &str, container: &str, query: &str) {
+        self.containers
+            .insert((host.to_owned(), container.to_owned()), query.to_owned());
+    }
     /// Sign a work unit's canonical object, which carries no product id. A
     /// cached grant is reused only while it passes every check a fresh one
     /// does and stays valid for `UNIT_GRANT_MARGIN_SECONDS`; otherwise the
