@@ -185,3 +185,72 @@ protocol step or decision rule above changes.
   wall time). ADR 0005 is amended so the driver hands its container grant to
   workers in a private file (ADR 0005, "Grant handoff"). Sessions run with
   that handoff. T3 is unchanged and still counts every signing attempt.
+
+## Result
+
+Decision: NO-GO, scored on 14 December 2026. T7 failed in both sessions. Every
+other measure passed in both. Nothing in `.dgov/governor.md` is unfrozen.
+
+Both sessions ran the configurations, protocol and thresholds above, with the
+2 December amendments, which were made after the unscored smoke run. Inputs
+were the same in both sessions:
+
+- Code: `main` at `e9d5e4b77c775183fdb2f6ee28dd8b6a8cf6dc33`.
+- Release binary SHA-256:
+  `0976201efd513c2089c1f5596c10d8e5636e621f498c378fa1287fdd85f90f7f`.
+- Request SHA-256:
+  `aa5e903157c2abfa6689e738f603463d859ee93b2db79127c84cf63f92fbe127`.
+- HTTP setting: 16 for every process.
+
+| | Session 1 | Session 2 |
+|---|---|---|
+| Started (local) | 13 Dec 2026, 06:00 | 14 Dec 2026, 14:00 |
+| Seed | 1797159622 | 1797274903 |
+| Runs ok | 40 / 40 | 40 / 40 |
+| H1 to H4 | hold | hold |
+| T1 | 1.000 [1.000, 1.000], pass | 1.000 [1.000, 1.000], pass |
+| T2 | 1.000 [1.000, 1.000], pass | 1.000 [1.000, 1.000], pass |
+| T3 | 0 worker signing requests, pass | 0 worker signing requests, pass |
+| T4 | 0.764 [0.764, 0.764], pass | 0.764 [0.764, 0.764], pass |
+| T5 | 23.2 MiB, pass | 24.1 MiB, pass |
+| T6 | 0.974 [0.965, 0.979], pass | 0.971 [0.964, 0.991], pass |
+| **T7** | **3.246 [2.743, 3.881], fail** | **4.195 [3.589, 4.494], fail** |
+| T8 | 0.344 [0.292, 0.392], pass | 0.313 [0.276, 0.349], pass |
+| T9 | 0.694 [0.540, 0.941], pass | 0.492 [0.427, 0.651], pass |
+| T10 | pass (20 units, 128 chunks) | pass (20 units, 128 chunks) |
+
+T1, T2 and T4 are given for w1. The w4 and w16 values are the same in both
+sessions.
+
+Median total wall time, in seconds:
+
+| | Session 1 | Session 2 |
+|---|---|---|
+| `unsplit` | 5.23 | 4.26 |
+| w1 | 16.96 | 17.85 |
+| w4 | 7.23 | 6.89 |
+| w16 | 5.48 | 4.64 |
+
+The median peak of concurrent requests was 16 for `unsplit`, 2 for w1, 8 for
+w4 and 26 for w16.
+
+Why T7 fails: a unit worker runs its units one after another. Within a unit,
+the tiles of each asset are read one at a time, and a unit holds one or two
+asset strips. So one worker has at most 2 requests in flight, while `unsplit`
+runs one task per asset and keeps 16 in flight. T7 compares a worker that
+reaches 2 with a process that reaches 16, and it measures that difference, not
+the overhead of splitting.
+
+In session 2, the w16 workers finished in a median 2.49 s against 4.26 s for
+`unsplit`. Most of the w16 total wall time is the driver's work before the
+workers start.
+
+Changing how many requests a worker keeps in flight would change the system
+under test. A new measurement of that would need its own gate, frozen before
+its first trial. It cannot be a rerun of this one.
+
+Results (gitignored):
+
+- `prototype-output/fleet-session1-20261213`
+- `prototype-output/fleet-session2-20261214`
+- `prototype-output/fleet-gate-decision-20261214`

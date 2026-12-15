@@ -2,7 +2,8 @@
 
 Status: first slice implemented on `claude/fleet-units`, 2026-11-24; Python
 binding added 2026-11-27; reference Zarr worker added 2026-11-30.
-Unreleased. Base: tag `pre-fleet-2026-11-24`.
+Unreleased. Base: tag `pre-fleet-2026-11-24`. Fleet evidence gate: NO-GO,
+14 December 2026 (see "Fleet evidence gate result").
 
 ## Goal
 
@@ -364,6 +365,22 @@ stored.
   reuses the header pages read for the first; signing in ordinary product
   preparation uses the longer retry schedule above; trace end events carry the
   request's client, and signing and catalog end events report `bytes` as null.
+
+## Fleet evidence gate result
+
+The gate in `docs/fleet-evidence-gate.md` returned NO-GO on 14 December 2026.
+The Ucayali HLS 30-day workload on Planetary Computer was run as `unsplit` and
+as 1, 4 and 16 workers in two sessions.
+
+- Passed in both sessions: request counts, bytes, signing, memory, scaling
+  from 1 to 4 and from 4 to 16 workers, and Python binding results identical
+  to the CLI workers.
+- Failed in both sessions: T7. One worker took 3.2 and 4.2 times as long as
+  `unsplit`, against a limit of 1.25.
+
+A worker runs its units one after another and reads each asset's tiles one at
+a time, so it has at most 2 requests in flight, while `unsplit` keeps 16. The
+figures and the cause are in the gate's "Result" section.
 
 ## Next
 
