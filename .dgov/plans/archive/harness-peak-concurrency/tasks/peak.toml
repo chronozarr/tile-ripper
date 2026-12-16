@@ -1,0 +1,92 @@
+[tasks.peak]
+summary = "Report peak concurrent HTTP requests per run in bench/units_scaling.py"
+role = "worker"
+prompt = """
+Orient:
+- Read `bench/units_scaling.py` in full. Note `summarize_trace`,
+  `rss_concurrency`, `finish_run`, `summarize`, `table` and `per_run_table`.
+- Read `src/http_trace.rs` for the trace format. Each line of a trace file is
+  one JSON object. A request writes a `start` event and later an `end` event
+  with the same `id`. Every event carries `time_unix_s`. An `id` is unique
+  within one trace file only, not across files.
+- Read the paragraph of `docs/fleet-evidence-gate.md` that begins "Total HTTP
+  concurrency is recorded, not controlled". This task adds the peak that
+  paragraph requires.
+- Do not change how any existing value is computed. Do not edit `src/` or
+  `docs/`. Use the Python standard library only.
+- No permitted shell command can check this task. Do not run any shell
+  command, including `python3`. Settlement runs the tests.
+
+Edit:
+1. In `bench/units_scaling.py`, in the concurrency section, add
+   `peak_concurrent_requests(traces: list[Path]) -> int`. It returns the
+   largest number of requests in flight at one instant, across all the given
+   trace files taken together. Rules:
+   - A request is in flight from the `time_unix_s` of its `start` event to the
+     `time_unix_s` of its `end` event. Requests of every client count.
+   - When an `end` event and a `start` event have the same `time_unix_s`, the
+     `end` is applied first, so back-to-back requests are not concurrent.
+   - A `start` with no `end` stays in flight for the rest of the sweep.
+   - A path that does not exist contributes no requests. An empty list
+     returns 0.
+2. In `finish_run`, set two new keys on `result`. Each process record holds
+   its trace path as a string under `trace`.
+   - `peak_concurrent_requests`: the peak over the same process list that
+     `result["rss"]` is computed from.
+   - `peak_concurrent_requests_driver`: the peak over the driver process's
+     trace, or `None` when there is no driver process, the same condition
+     `rss_driver_bytes` uses.
+3. In `summarize`, add to each row:
+   - `peak_concurrent_requests`: `{"median": ..., "raw": [...]}` over the
+     successful runs, the same shape as `row["requests"]`.
+   - `peak_concurrent_requests_driver`: the list of each run's value over all
+     runs, the same shape as `row["non_2xx"]`.
+4. In `table`, add a column headed `peak conc` directly after `requests`,
+   showing the row's median with no decimal places. In `per_run_table`, add a
+   column headed `peak conc` directly after `requests`, showing the run's
+   `peak_concurrent_requests`.
+5. In the module docstring of `bench/units_scaling.py`, add one sentence
+   saying that peak concurrent requests are counted from the start and end
+   events of the per-process HTTP traces.
+6. Create `bench/test_units_scaling.py` with `unittest.TestCase` tests. Use
+   the standard library only, not pytest. Import the harness with
+   `import units_scaling`; the tests run with `bench` as the start directory.
+   Write trace files into a `tempfile.TemporaryDirectory`. A start event and
+   its end event look like this, one JSON object per line:
+   `{"event": "start", "id": 1, "client": "native", "method": "GET", "source": "a.tif", "range": "bytes=100-199", "conditional": false, "time_unix_s": 10.0, "pid": 1}`
+   `{"event": "end", "id": 1, "client": "native", "status": 206, "bytes": 100, "time_unix_s": 10.5, "pid": 1}`
+   Tests for `peak_concurrent_requests`:
+   - an empty list returns 0, and a list holding only a missing path returns 0
+   - one file with two requests that do not overlap returns 1
+   - one file with three requests all in flight at once returns 3
+   - two files, each with one request, overlapping in time, both using
+     `id` 1, return 2
+   - a request that ends at the same `time_unix_s` another starts returns 1
+   - a `start` with no `end`, followed later by a complete request, returns 2
+   - a `signing` client request overlapping a `native` request returns 2
+   Tests for `finish_run`. Build each process record as a dict with `label`,
+   `trace` (the path as a string), `max_rss_bytes`, `user_s`, `system_s`,
+   `start_unix_s`, `end_unix_s`, and `http` set to
+   `units_scaling.summarize_trace(path, 0.0)`. Call
+   `units_scaling.finish_run({"processes": records}, 1)`.
+   - with a driver record labelled `units` whose trace has three overlapping
+     requests, and two worker records labelled `worker-00` and `worker-01`
+     whose single requests overlap each other but not the driver's,
+     `peak_concurrent_requests` is 2 and `peak_concurrent_requests_driver`
+     is 3
+   - with one record labelled `stream`, `peak_concurrent_requests` is that
+     trace's peak and `peak_concurrent_requests_driver` is `None`
+
+Verify:
+- Do not run any command. Read `bench/units_scaling.py` once more and confirm
+  that `finish_run`, `summarize`, `table` and `per_run_table` each use the new
+  value, that both tables have the same number of header cells as row cells,
+  and that no existing key or column was renamed or removed.
+- Read `bench/test_units_scaling.py` and confirm every test listed in step 6
+  exists and that each expected number follows from the events it writes.
+"""
+commit_message = "Report peak concurrent requests in the units harness"
+test_cmd = "python3 -m unittest discover -s bench -p test_units_scaling.py"
+files.edit = ["bench/units_scaling.py"]
+files.create = ["bench/test_units_scaling.py"]
+files.read = ["src/http_trace.rs", "docs/fleet-evidence-gate.md"]

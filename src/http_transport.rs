@@ -5,6 +5,8 @@ use std::{io::Read, sync::atomic::AtomicBool};
 
 #[path = "http_trace.rs"]
 mod trace;
+#[cfg(test)]
+pub(crate) use trace::signing_fields;
 pub(crate) use trace::Trace;
 
 /// One anonymous COG connection pool for identity checks and conditional TIFF

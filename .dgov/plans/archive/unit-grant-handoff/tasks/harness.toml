@@ -1,0 +1,61 @@
+[tasks.harness]
+summary = "Run every harness process at HTTP setting 16 and hand grants from driver to workers"
+role = "worker"
+prompt = """
+Orient:
+- Read the "Amendments" section at the end of `docs/fleet-evidence-gate.md`
+  and the "Grant handoff" section of `docs/0005-fleet-work-units.md`. They
+  are the specification for this task.
+- Read `bench/units_scaling.py` and `bench/test_units_scaling.py` in full.
+  Note `start`, `run_pool`, `run_unsplit`, `run_units`, `run_unit_processes`,
+  `run_stream_workers`, `execute`, `secret_hits` and `main`.
+- The CLI flags this task uses are being added by another task:
+  `tile-ripper units REQUEST.json --target-mib MIB --grants NEW_PRIVATE_FILE`
+  and `tile-ripper run --grants PRIVATE_FILE UNIT.json|-`.
+- Standard library only. Do not change how any existing value is computed and
+  do not rename or remove any key or column. No permitted shell command can
+  check Python; do not run any shell command. Settlement runs the tests.
+
+Edit:
+1. Add `--http-workers` (int, default 16). In `main`, put
+   `TILE_RIPPER_WORKERS` and `TILE_RIPPER_PER_HOST`, both set to that value,
+   into the `env` every process gets. Record `http_workers` in `meta`.
+2. In `run_units`, create a private directory with
+   `tempfile.mkdtemp(prefix="tile-ripper-grants-")` outside `run_dir`, and use
+   `grants = <that directory>/grants.json`. Add `--grants`, `grants` to the
+   driver command. Pass `--grants grants` to every worker command (both
+   modes, before the unit argument) only when the driver left that file.
+   Record `result["grants_handoff"]` as whether it did. In a `finally`
+   block, remove the file if present and then the directory, so no grant
+   outlives the run even when the driver or a worker fails. `run_unsplit`
+   sets `result["grants_handoff"] = False`.
+3. Add `grants_handoff` (per-run list) to each `summarize` row.
+4. Tests in `bench/test_units_scaling.py`, using a fake binary: in a
+   temporary directory, write an executable Python script (shebang
+   `#!/usr/bin/env python3`, mode 0o755) that imitates the CLI:
+   - `units REQUEST --target-mib T --grants PATH`: prints two unit lines
+     `{"id": "u0", "sources": [{}], "estimate": {"payload_bytes": 1, "tiles": 1}}`
+     and `u1` likewise, writes `{"grants": []}` to PATH, exits 0;
+   - `run --grants PATH -`: fails with exit 3 unless PATH exists; for each
+     stdin line prints a receipt
+     `{"status": "complete", "unit": ID, "chunks": 1, "decoded_bytes": 2, "source_data_requests": 1, "source_data_bytes": 1, "samples": {}}`;
+   - writes nothing to the HTTP trace.
+   With it, call `run_units` for a stream config with 2 workers and assert:
+   the run is ok; `grants_handoff` is true; every worker received
+   `--grants` (make the fake record its argv to a file in the temporary
+   directory); and after the call neither the grants file nor its directory
+   exists. Add a second fake whose `units` exits 1 after writing the grants
+   file, and assert the grants file and directory are still removed and the
+   run failed at the driver. Add a test that `main`'s environment
+   construction sets both variables, through whatever small function you
+   factor out for step 1.
+
+Verify:
+- Do not run any command. Read both files again and confirm the grants file
+  is never inside `run_dir`, is removed on every path out of `run_units`,
+  and that `table` header and row cell counts still match.
+"""
+commit_message = "Run harness processes at HTTP 16 and hand grants to workers"
+test_cmd = "python3 -m unittest discover -s bench -p test_units_scaling.py"
+files.edit = ["bench/units_scaling.py", "bench/test_units_scaling.py"]
+files.read = ["docs/fleet-evidence-gate.md", "docs/0005-fleet-work-units.md"]

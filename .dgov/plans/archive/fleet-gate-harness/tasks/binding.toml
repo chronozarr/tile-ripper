@@ -1,0 +1,60 @@
+[tasks.binding]
+summary = "Check that the Python binding delivers the CLI workers' samples (T10)"
+role = "worker"
+depends_on = ["tasks/fingerprint.fingerprint"]
+prompt = """
+Orient:
+- Read `src/fingerprint.rs` for the sample fingerprint this task reproduces
+  in numpy, `python/tile_ripper.pyi` for the binding's interface,
+  `python/tests/test_units.py` for how chunks are placed by `window`, and the
+  T10 line of `docs/fleet-evidence-gate.md`.
+- The point of T10 is that arrays handed to Python match what the CLI
+  workers decoded. So the fingerprint must be computed in Python from
+  `chunk.array` and `chunk.window`, not copied from a receipt.
+- Use numpy and the standard library only. Import `tile_ripper` inside
+  `main` only, so the tests run without the binding. Do not edit any
+  existing file. Do not run any shell command; settlement runs the tests.
+
+Edit:
+1. Create `bench/fleet_binding_check.py`:
+   - `array_fingerprint(array, x, y) -> tuple[int, int]` (count, checksum)
+     for a 2-D array whose top-left sample is at source column x, row y.
+     Compute with numpy uint64 arithmetic under
+     `numpy.errstate(over="ignore")`: values widened without sign extension
+     (view signed integers as the unsigned type of the same width, view
+     float32 and float64 as uint32 and uint64), then
+     `sample_hash = splitmix64(((y << 32) | x) ^ splitmix64(bits))` per
+     sample, summed modulo 2**64. Use the constants in `src/fingerprint.rs`.
+   - `add(samples: dict, asset_id: str, count: int, checksum: int)` that
+     accumulates into a map of asset id to `{"count", "checksum"}` with the
+     checksum kept as an int, and `to_hex(samples)` that returns the map with
+     16-digit lowercase hex checksums.
+   - `main`: `python3 bench/fleet_binding_check.py RUN_DIR --out FILE`, where
+     RUN_DIR is one harness run directory of a unit config (it holds
+     `units.jsonl` and `worker-*.stdout`). Refuse an existing `--out`. Set
+     `TILE_RIPPER_COG_BACKEND=native` in `os.environ`. With one
+     `tile_ripper.Worker()`, stream every unit in `units.jsonl` in order;
+     fingerprint each chunk; after each unit, compare the unit's Python
+     fingerprint with its `stream.receipt["samples"]`. Merge all units and
+     compare with the merge of the `samples` of every complete receipt line
+     in RUN_DIR's `worker-*.stdout` files. Write JSON with `pass`, `units`,
+     `chunks`, `samples` (hex), `cli_samples` (hex) and `mismatches` (a list
+     of short strings). Exit non-zero when `pass` is false.
+2. Create `bench/test_fleet_binding_check.py` with unittest tests using these
+   exact vectors:
+   - int16 `[[1, -1], [0, 2]]` at x 10, y 20 -> count 4, checksum
+     `0x05e36e3ba07acede`;
+   - float32 `[[1.5]]` at x 1, y 0 -> count 1, checksum `0x90381b814f8718ca`;
+   - uint16 `[[5]]` at x 7, y 3 -> checksum `0x431094bd35c2afef`;
+   - splitting the int16 array into its two rows (the second at y 21) and
+     adding both gives the same result as the whole;
+   - `to_hex` pads to 16 digits.
+
+Verify:
+- Do not run any command. Read both files and confirm the constants match
+  `src/fingerprint.rs` and that `tile_ripper` is imported only in `main`.
+"""
+commit_message = "Add the Python binding sample check for T10"
+test_cmd = "python3 -m unittest discover -s bench -p test_fleet_binding_check.py"
+files.create = ["bench/fleet_binding_check.py", "bench/test_fleet_binding_check.py"]
+files.read = ["src/fingerprint.rs", "python/tile_ripper.pyi", "python/tests/test_units.py", "docs/fleet-evidence-gate.md"]

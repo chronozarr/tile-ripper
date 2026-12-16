@@ -1,9 +1,9 @@
 name: Rust engine
 on:
   push:
-    paths: ['src/**', 'tests/**', 'examples/**', 'bench/**', 'scripts/**', 'vendor/**', 'consumers/**', '.cargo/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/rust.yml']
+    paths: ['src/**', 'tests/**', 'examples/**', 'bench/**', 'scripts/**', 'vendor/**', 'consumers/**', 'python/**', '.cargo/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/rust.yml']
   pull_request:
-    paths: ['src/**', 'tests/**', 'examples/**', 'bench/**', 'scripts/**', 'vendor/**', 'consumers/**', '.cargo/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/rust.yml']
+    paths: ['src/**', 'tests/**', 'examples/**', 'bench/**', 'scripts/**', 'vendor/**', 'consumers/**', 'python/**', '.cargo/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/rust.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,3 +71,38 @@ jobs:
       - run: cargo +1.92.0 check --locked --manifest-path consumers/native-stats/Cargo.toml
       - run: cargo +1.92.0 check --locked --manifest-path consumers/native-stats/Cargo.toml --no-default-features --features native-cog
       - run: cargo +1.92.0 check --locked --manifest-path consumers/native-stats/Cargo.toml --no-default-features --features icechunk
+  python-binding:
+    name: Python binding
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # maturin runs plain `cargo`; keep it on the toolchain this job checks.
+      RUSTUP_TOOLCHAIN: 1.92.0
+      # The runner has no user uv config. Apply the seven-day cutoff that
+      # python/uv.lock records, and use the runner's own Python.
+      UV_EXCLUDE_NEWER: 7 days
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install 1.92.0 --profile minimal --component clippy
+      - name: Build the binding
+        run: cargo +1.92.0 build --locked -p tile-ripper-python
+      - name: Lint the binding
+        run: cargo +1.92.0 clippy --locked -p tile-ripper-python --all-targets -- -D warnings
+      - name: Build the CLI the Python tests compare against
+        run: cargo +1.92.0 build --locked --no-default-features --features native-cog
+      - name: Install uv
+        run: pipx install uv==0.13.5
+      - name: Install the locked Python environment
+        working-directory: python
+        env:
+          # maturin defaults to a release build; the tests need only a debug one.
+          MATURIN_PEP517_ARGS: --profile dev
+        # zarr, and with it the Zarr worker tests, needs Python 3.11 or later.
+        run: uv sync --locked --python '>=3.11'
+      - name: Test the binding
+        working-directory: python
+        env:
+          TILE_RIPPER_BIN: ${{ github.workspace }}/target/debug/tile-ripper
+        run: uv run --offline --no-sync pytest -q

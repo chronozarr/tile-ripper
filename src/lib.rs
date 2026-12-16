@@ -38,6 +38,7 @@ mod zarr_io;
 
 mod zarr_decode;
 
+mod fingerprint;
 mod pixels;
 pub use pixels::Pixels;
 
@@ -49,6 +50,8 @@ pub mod stream;
 
 #[cfg(feature = "native-cog")]
 mod native_cog;
+#[cfg(feature = "native-cog")]
+pub mod units;
 
 #[cfg(feature = "icechunk")]
 mod icechunk_source;
