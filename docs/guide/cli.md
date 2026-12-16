@@ -144,6 +144,8 @@ The first typed cases are:
 | `UNSUPPORTED_STAC_COLLECTION` | The collection is outside the supported STAC adapter; details identify supported collections. |
 | `SOURCE_IDENTITY_HTTP_ERROR` | The provider's response prevented source identity validation; `http_status` records the actual response. |
 | `SOURCE_IDENTITY_TRANSPORT_ERROR` | Source identity validation failed at the transport layer; no HTTP status may be available. |
+| `SIGNING_HTTP_ERROR` | The Planetary Computer signing service refused a selected source; `http_status` records its final response. A 429 or 5xx is reported after six attempts and is retryable. |
+| `SIGNING_TRANSPORT_ERROR` | Signing a selected source failed at the transport layer on all six attempts; no HTTP status is available. |
 | `WORK_UNITS_FAILED` | `run` finished with failed work units; details give the `failed` and `ran` counts. For `run -` the failures are the `failed` lines on stdout. For a single unit file the message is that unit's scrubbed failure text and details name its `unit` and `job`. |
 | `OPERATION_FAILED` | An otherwise untyped failure. Retryability is unknown; arbitrary underlying error text is withheld from this JSON fallback. |
 
