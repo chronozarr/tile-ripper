@@ -282,7 +282,13 @@ fn explicit_native_profile_error_does_not_fall_back_to_gdal() {
     std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
     let select = |backend: &str, inherited: &str| {
         Command::new(env!("CARGO_BIN_EXE_tile-ripper"))
-            .args(["plan", path.to_str().unwrap(), "--backend", backend])
+            .args([
+                "plan",
+                path.to_str().unwrap(),
+                "--backend",
+                backend,
+                "--human",
+            ])
             .env("TILE_RIPPER_COG_BACKEND", inherited)
             .output()
             .unwrap()
