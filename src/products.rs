@@ -10,8 +10,8 @@ pub mod dswx_ni;
 pub mod profile;
 pub mod routing;
 use crate::{
-    acquisition, cog::LayoutCache, fail, Asset, Budget, Format, Grid, Request, Result, Sink,
-    Source, Spatial, Time, Variable,
+    acquisition, cog::LayoutCache, error::Diagnostic, fail, Asset, Budget, Format, Grid, Request,
+    Result, Sink, Source, Spatial, Time, Variable,
 };
 use reqwest::{blocking::Client, redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
@@ -1394,18 +1394,27 @@ fn retry_signing<T>(
                     String::new()
                 };
                 return Err(match failure {
-                    SigningFailure::Transport => {
-                        format!("signing transport failed{tries}; check the network and run again")
-                            .into()
-                    }
-                    SigningFailure::Status { status, .. } => format!(
-                        "product catalog/signing HTTP status {status}{tries}{}",
-                        if status == 429 {
-                            "; the signing service is rate-limiting, run again later or with fewer workers"
-                        } else {
-                            ""
-                        }
+                    SigningFailure::Transport => Diagnostic::new(
+                        "SIGNING_TRANSPORT_ERROR",
+                        "signing",
+                        format!("signing transport failed{tries}; check the network and run again"),
                     )
+                    .with_retryable(true)
+                    .into(),
+                    SigningFailure::Status { status, .. } => Diagnostic::new(
+                        "SIGNING_HTTP_ERROR",
+                        "signing",
+                        format!(
+                            "product catalog/signing HTTP status {status}{tries}{}",
+                            if status == 429 {
+                                "; the signing service is rate-limiting, run again later or with fewer workers"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                    .with_http_status(status)
+                    .with_retryable(transient)
                     .into(),
                     SigningFailure::Invalid(error) => error,
                 });
@@ -1456,12 +1465,22 @@ fn signed_planetary(
     href: &str,
 ) -> Result<String> {
     let result = signatures.sign(product, href, || planetary_signature(c, href));
-    result.map_err(|error| {
-        let alternative = if product.starts_with("hls-") {
-            " For a different qualified route, explicitly create a fresh --provider earthdata plan with --auth earthdata --netrc PRIVATE_FILE; supplied observations must be explicitly rediscovered against that provider."
-        } else { "" };
-        format!("selected planetary_computer source {} could not be signed: {error}; no provider switch occurred. Explicitly create a fresh plan to retry the canonical object.{alternative}",crate::stac_workflow::safe_reference(href)).into()
-    })
+    result.map_err(|error| unsigned(product, href, error))
+}
+/// The failure to sign one selected source. A typed signing failure keeps its
+/// code, HTTP status and retryability under the new text.
+fn unsigned(
+    product: &str,
+    href: &str,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let alternative = if product.starts_with("hls-") {
+        " For a different qualified route, explicitly create a fresh --provider earthdata plan with --auth earthdata --netrc PRIVATE_FILE; supplied observations must be explicitly rediscovered against that provider."
+    } else {
+        ""
+    };
+    let message = format!("selected planetary_computer source {} could not be signed: {error}; no provider switch occurred. Explicitly create a fresh plan to retry the canonical object.{alternative}", crate::stac_workflow::safe_reference(href));
+    crate::error::context("signing", message, error)
 }
 /// Translate product selection to ordinary source assets, inspect, then check
 /// scientific expectations. No descriptor can override a physical format gate.
@@ -2324,6 +2343,66 @@ mod signing_retry_tests {
         ))]);
         assert_eq!(result.unwrap_err().to_string(), "catalog missing href");
         assert_eq!(attempts, 1);
+    }
+
+    /// The public error record for a signing result that failed.
+    fn record(result: Result<&'static str>) -> Value {
+        let error = result.unwrap_err();
+        serde_json::to_value(crate::error::envelope(error.as_ref())).unwrap()["error"].clone()
+    }
+
+    #[test]
+    fn final_signing_failures_carry_their_status_and_retryability() {
+        let (result, ..) = script((0..6).map(|_| Err(status(429))).collect());
+        let limited = record(result);
+        assert_eq!(limited["code"], "SIGNING_HTTP_ERROR");
+        assert_eq!(limited["stage"], "signing");
+        assert_eq!(limited["http_status"], 429);
+        assert_eq!(limited["retryable"], true);
+        assert!(limited["message"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP status 429 after 6 attempts"));
+
+        let (result, ..) = script(vec![Err(status(403))]);
+        let refused = record(result);
+        assert_eq!(refused["code"], "SIGNING_HTTP_ERROR");
+        assert_eq!(refused["http_status"], 403);
+        assert_eq!(refused["retryable"], false);
+
+        let (result, ..) = script((0..6).map(|_| Err(SigningFailure::Transport)).collect());
+        let transport = record(result);
+        assert_eq!(transport["code"], "SIGNING_TRANSPORT_ERROR");
+        assert!(transport["http_status"].is_null());
+        assert_eq!(transport["retryable"], true);
+
+        let (result, ..) = script(vec![Err(SigningFailure::Invalid(
+            "catalog missing href".into(),
+        ))]);
+        assert_eq!(record(result)["code"], "OPERATION_FAILED");
+    }
+
+    #[test]
+    fn an_unsigned_source_keeps_the_signing_status_without_its_locator() {
+        let href = "https://example.blob.core.windows.net/hls2/S30/a.B04.tif?sig=SECRET";
+        let (result, ..) = script((0..6).map(|_| Err(status(429))).collect());
+        let error = unsigned("hls-s30", href, result.unwrap_err());
+        let text = error.to_string();
+        assert!(text.contains("could not be signed"), "{text}");
+        assert!(text.contains("status 429"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        let value = serde_json::to_value(crate::error::envelope(error.as_ref())).unwrap();
+        let record = &value["error"];
+        assert_eq!(record["code"], "SIGNING_HTTP_ERROR");
+        assert_eq!(record["http_status"], 429);
+        assert_eq!(record["retryable"], true);
+        assert_eq!(record["details"]["context_stages"], json!(["signing"]));
+        assert!(!value.to_string().contains("SECRET"), "{value}");
+
+        let untyped = unsigned("landsat-c2-l2", href, "signer returned invalid URL".into());
+        let value = serde_json::to_value(crate::error::envelope(untyped.as_ref())).unwrap();
+        assert_eq!(value["error"]["code"], "OPERATION_FAILED");
+        assert!(!untyped.to_string().contains("SECRET"));
     }
 
     #[test]
