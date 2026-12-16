@@ -405,6 +405,13 @@ fn a_unit_stream_reports_each_failure_and_runs_the_units_after_it() {
     assert!(!output.status.success(), "a failed unit must fail the run");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("2 of 4 work units failed"), "{stderr}");
+    let error = &lines(&output.stderr)[0];
+    assert_eq!(error["document_type"], "error");
+    assert_eq!(error["error"]["code"], "WORK_UNITS_FAILED");
+    assert_eq!(error["error"]["stage"], "units");
+    assert_eq!(error["error"]["details"]["failed"], 2);
+    assert_eq!(error["error"]["details"]["ran"], 4);
+    assert!(!stderr.contains("test-only"), "{stderr}");
     let records = lines(&output.stdout);
     assert_eq!(records.len(), 4, "{records:?}");
     assert_eq!(records[0]["status"], "complete");
@@ -444,6 +451,37 @@ fn a_unit_stream_reports_each_failure_and_runs_the_units_after_it() {
     let output = binary(&["run", file.to_str().unwrap()], "");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(lines(&output.stdout)[0]["status"], "complete");
+
+    // A failed single-unit file reports on stderr what `run -` printed on stdout.
+    std::fs::write(&file, text(&edited)).unwrap();
+    let output = binary(&["run", file.to_str().unwrap()], "");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = &lines(&output.stderr)[0]["error"];
+    assert_eq!(error["code"], "WORK_UNITS_FAILED");
+    assert_eq!(error["message"], records[2]["error"]);
+    assert_eq!(error["details"]["failed"], 1);
+    assert_eq!(error["details"]["ran"], 1);
+    assert_eq!(error["details"]["unit"], edited.id.as_str());
+    assert_eq!(error["details"]["job"], edited.job.as_str());
+
+    // An unreadable or malformed unit file is an argument error with a closed label.
+    for (content, label) in [
+        (None, "cannot read unit file"),
+        (Some("{\"not\": \"a unit\"}"), "not one work unit"),
+    ] {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-a-unit.json");
+        if let Some(content) = content {
+            std::fs::write(&file, content).unwrap();
+        }
+        let output = binary(&["run", file.to_str().unwrap()], "");
+        assert!(!output.status.success(), "{output:?}");
+        let error = &lines(&output.stderr)[0]["error"];
+        assert_eq!(error["code"], "INVALID_ARGUMENTS", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(label), "{message}");
+        assert!(!message.contains("not-a-unit.json"), "{message}");
+    }
 }
 
 #[test]
@@ -470,6 +508,14 @@ fn target_mib_accepts_fractions_and_refuses_non_positive_sizes() {
         assert!(
             stderr.contains("expected a positive number of MiB"),
             "{mib}: {stderr}"
+        );
+        let error = &lines(&output.stderr)[0]["error"];
+        assert_eq!(error["code"], "INVALID_ARGUMENTS", "{mib}: {error}");
+        assert_eq!(error["stage"], "cli");
+        assert_eq!(error["retryable"], false);
+        assert!(
+            !error["message"].as_str().unwrap().contains(mib),
+            "{mib}: {error}"
         );
     }
 }
