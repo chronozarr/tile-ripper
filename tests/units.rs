@@ -466,11 +466,15 @@ fn a_unit_stream_reports_each_failure_and_runs_the_units_after_it() {
     assert_eq!(error["details"]["job"], edited.job.as_str());
 
     // An unreadable or malformed unit file is an argument error with a closed label.
-    for (content, label) in [
-        (None, "cannot read unit file"),
-        (Some("{\"not\": \"a unit\"}"), "not one work unit"),
+    for (name, content, label) in [
+        ("never-written-unit.json", None, "cannot read unit file"),
+        (
+            "not-a-unit.json",
+            Some("{\"not\": \"a unit\"}"),
+            "not one work unit",
+        ),
     ] {
-        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-a-unit.json");
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         if let Some(content) = content {
             std::fs::write(&file, content).unwrap();
         }
@@ -480,7 +484,7 @@ fn a_unit_stream_reports_each_failure_and_runs_the_units_after_it() {
         assert_eq!(error["code"], "INVALID_ARGUMENTS", "{error}");
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(label), "{message}");
-        assert!(!message.contains("not-a-unit.json"), "{message}");
+        assert!(!message.contains(name), "{message}");
     }
 }
 
