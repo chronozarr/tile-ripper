@@ -3,9 +3,37 @@ use std::path::Path;
 use tile_ripper::{
     acquisition,
     cog::LayoutCache,
+    error::Diagnostic,
     products::{self, ProductRequest},
     units, Request, Result,
 };
+
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+
+/// An argument or input failure for the JSON error envelope. The label is
+/// closed: paths, values and parser text stay in the cause, which is never
+/// serialized.
+fn argument(label: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("INVALID_ARGUMENTS", "cli", label).with_retryable(false)
+}
+
+/// The failure of the one unit `run UNIT.json` was given. The message is the
+/// scrubbed text `run -` prints for the same unit on stdout.
+fn unit_failed(unit: &units::Unit, error: Cause) -> Cause {
+    let record = units::failure(Some(unit), error);
+    Diagnostic::new(
+        "WORK_UNITS_FAILED",
+        "units",
+        record["error"].as_str().unwrap_or_default(),
+    )
+    .with_details(serde_json::json!({
+        "failed": 1,
+        "ran": 1,
+        "unit": record["unit"],
+        "job": record["job"],
+    }))
+    .into()
+}
 
 const HELP: &str = r#"tile-ripper units REQUEST.json [--target-mib MIB] [--grants NEW_PRIVATE_FILE]
   Prepare the request once and print independent work units, one JSON object
@@ -50,11 +78,11 @@ pub fn units(args: &[String]) -> Result<()> {
         let slot = match flag.as_str() {
             "--target-mib" => &mut target_mib,
             "--grants" => &mut grants,
-            _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
+            _ => return Err(argument(format!("unexpected units arguments\n{HELP}")).into()),
         };
         match (flags.next(), slot.is_some()) {
             (Some(value), false) => *slot = Some(value),
-            _ => return Err(format!("unexpected units arguments\n{HELP}").into()),
+            _ => return Err(argument(format!("unexpected units arguments\n{HELP}")).into()),
         }
     }
     let target = match target_mib {
@@ -65,18 +93,21 @@ pub fn units(args: &[String]) -> Result<()> {
             .filter(|mib| mib.is_finite() && *mib > 0.0)
             .map(|mib| (mib * 1024.0 * 1024.0).round() as u64)
             .filter(|bytes| *bytes > 0)
-            .ok_or_else(|| format!("--target-mib {value}: expected a positive number of MiB"))?,
+            .ok_or_else(|| argument("--target-mib: expected a positive number of MiB"))?,
     };
-    let input: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[0])?)
-        .map_err(|e| format!("{}: not JSON ({e})", args[0]))?;
+    let bytes = std::fs::read(&args[0]).map_err(|e| {
+        argument("cannot read request file; check path and permissions").with_cause(e.into())
+    })?;
+    let input: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| argument("request file is not JSON").with_cause(e.into()))?;
     let mut cache = LayoutCache::default();
     let prepared = if input.get("product").is_some() {
         let request: ProductRequest = serde_json::from_value(input)
-            .map_err(|e| format!("{}: invalid product request ({e})", args[0]))?;
+            .map_err(|e| argument("invalid product request").with_cause(e.into()))?;
         products::prepare(&request, &mut cache)?
     } else {
         let request: Request = serde_json::from_value(input)
-            .map_err(|e| format!("{}: not a Tile-Ripper request ({e})", args[0]))?;
+            .map_err(|e| argument("not a Tile-Ripper request").with_cause(e.into()))?;
         acquisition::prepare(&request, &mut cache)?
     };
     let stdout = std::io::stdout();
@@ -110,11 +141,15 @@ pub fn run(args: &[String]) -> Result<()> {
     if input == "-" {
         return run_stream(&mut worker);
     }
-    let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: cannot read ({e})"))?;
-    let unit: units::Unit = serde_json::from_str(text.trim()).map_err(|e| {
-        format!("{input}: not one work unit ({e}); pass a single unit, or use run - for JSON lines")
+    let text = std::fs::read_to_string(input).map_err(|e| {
+        argument("cannot read unit file; check path and permissions").with_cause(e.into())
     })?;
-    println!("{}", serde_json::to_string(&run_one(&mut worker, &unit)?)?);
+    let unit: units::Unit = serde_json::from_str(text.trim()).map_err(|e| {
+        argument("not one work unit; pass a single unit, or use run - for JSON lines")
+            .with_cause(e.into())
+    })?;
+    let receipt = run_one(&mut worker, &unit).map_err(|e| unit_failed(&unit, e))?;
+    println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }
 
@@ -128,7 +163,11 @@ fn run_stream(worker: &mut units::Worker) -> Result<()> {
     let stdout = std::io::stdout();
     let (mut ran, mut failed) = (0usize, 0usize);
     for (index, line) in std::io::stdin().lock().lines().enumerate() {
-        let line = line.map_err(|e| format!("stdin line {}: cannot read ({e})", index + 1))?;
+        let line = line.map_err(|e| {
+            argument("cannot read a work unit line from stdin")
+                .with_details(serde_json::json!({"line": index + 1}))
+                .with_cause(e.into())
+        })?;
         if line.trim().is_empty() {
             continue;
         }
@@ -149,9 +188,12 @@ fn run_stream(worker: &mut units::Worker) -> Result<()> {
         writeln!(stdout.lock(), "{}", serde_json::to_string(&record)?)?;
     }
     if failed > 0 {
-        return Err(format!(
-            "{failed} of {ran} work units failed; see the failure lines on stdout"
+        return Err(Diagnostic::new(
+            "WORK_UNITS_FAILED",
+            "units",
+            format!("{failed} of {ran} work units failed; see the failure lines on stdout"),
         )
+        .with_details(serde_json::json!({"failed": failed, "ran": ran}))
         .into());
     }
     Ok(())

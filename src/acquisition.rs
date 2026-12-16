@@ -1308,7 +1308,7 @@ pub(crate) fn safe_error(
             }
         }
     }
-    format!("{stage}: {}", scrub_urls(message)).into()
+    crate::error::context(stage, scrub_urls(message), e)
 }
 /// Replace every http(s) URL in `message` with `[source]`. Native errors
 /// sometimes contain resolved URLs not present in the input request.
